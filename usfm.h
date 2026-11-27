@@ -738,14 +738,18 @@ enum {
     USFM_MP_HEADING = 0x04              /* heading paragraph */
 };
 
+/* One generated row per marker key, 8 bytes. The name itself is
+ * USFM_MarkerKeys[row] (its first 8 bytes as a little-endian value,
+ * zero-padded) plus `tail` (its 9th byte); keys are at most 9 bytes. */
 typedef struct USFM_MarkerRow {
-    const char *name;
     uint8_t     name_length;
     uint8_t     role;                   /* enum USFM_Role */
     uint8_t     level;                  /* fixed level of a full-name
                                            key such as k1, else 0 */
     uint8_t     props;                  /* USFM_MP_* */
     USFM_Marker marker;
+    uint8_t     tail;                   /* 9th name byte, or 0 */
+    uint8_t     reserved;
 } USFM_MarkerRow;
 
 #define USFM_ROW_NONE 0xFFFFu
@@ -763,25 +767,58 @@ enum {
                                            \ / | ~ " */
 };
 
-/* Perfect-hash input: first two and last two bytes plus the length.
- * Bytes past the end of a short name are never read. */
-static uint32_t usfm__marker_hash(const char *name, uint32_t length)
+/* Byte order, for loading a name as a USFM_MarkerKeys value. Compilers
+ * that don't say get the byte loop, which is correct everywhere. */
+#if (defined(__BYTE_ORDER__) && defined(__ORDER_LITTLE_ENDIAN__) && \
+     __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__) || defined(_MSC_VER)
+#  define USFM__LITTLE_ENDIAN 1
+#else
+#  define USFM__LITTLE_ENDIAN 0
+#endif
+
+/* The USFM_MarkerKeys value of a name: its first min(length, 8) bytes as
+ * a little-endian value, zero-padded; length is 1 to 9. `avail`
+ * (>= length) bytes are readable at `name`: with 8 or more it is one
+ * 8-byte load and a mask, otherwise (near the end of the input) only
+ * `length` bytes are read. */
+static uint64_t usfm__name_key(const char *name, uint32_t length, uint32_t avail)
 {
-    const uint8_t *s = (const uint8_t *)name;
-    uint32_t b0, b1, b2, b3;
-    USFM_ASSERT(name != NULL && length > 0);
-    b0 = s[0];
-    b1 = length > 1 ? s[1] : 0u;
-    b2 = length > 2 ? s[length - 2] : 0u;
-    b3 = length > 1 ? s[length - 1] : 0u;
-    return (b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)) ^ (length * 0x9E3779B1u);
+    /* [length]: the bytes of a name of that length in a key */
+    static const uint64_t mask[10] = {
+        0, UINT64_C(0xFF), UINT64_C(0xFFFF), UINT64_C(0xFFFFFF), UINT64_C(0xFFFFFFFF),
+        UINT64_C(0xFFFFFFFFFF), UINT64_C(0xFFFFFFFFFFFF), UINT64_C(0xFFFFFFFFFFFFFF),
+        UINT64_MAX, UINT64_MAX
+    };
+    uint32_t n = length < 8u ? length : 8u, i;
+    uint64_t key = 0;
+    USFM_ASSERT(length >= 1u && length <= 9u);
+#if USFM__LITTLE_ENDIAN
+    if (avail >= 8u) {
+        memcpy(&key, name, 8);          /* one load: a constant-size memcpy */
+        return key & mask[length];
+    }
+#else
+    (void)avail;
+#endif
+    /* A byte loop, not a variable-length memcpy: a library call here
+     * would make the lookup save and restore registers on every call. */
+    for (i = 0; i < n; i++) key |= (uint64_t)(uint8_t)name[i] << (8u * i);
+    return key;
 }
 
-/* Multiply-shift reduction: any slot_count, no division. */
-static uint32_t usfm__marker_slot(uint32_t hash, uint32_t seed, uint32_t slot_count)
+/* Perfect-hash input: a name's USFM_MarkerKeys value (usfm__name_key)
+ * plus its length, which tells a 9-byte name from its 8-byte prefix. */
+static uint64_t usfm__marker_hash(uint64_t key, uint32_t length)
 {
-    uint32_t mixed = hash * seed;       /* wraps mod 2^32 on purpose */
-    return (uint32_t)(((uint64_t)mixed * slot_count) >> 32);
+    return key + length;                /* wraps on purpose */
+}
+
+/* Multiply-shift into 2^bits slots (1 <= bits <= 32): one multiply mixes
+ * all eight key bytes, and the top bits are the slot. */
+static uint32_t usfm__marker_slot(uint64_t hash, uint64_t seed, uint32_t bits)
+{
+    USFM_ASSERT(bits >= 1u && bits <= 32u);
+    return (uint32_t)((hash * seed) >> (64u - bits));     /* wraps on purpose */
 }
 
 #ifndef USFM_CODEGEN_BOOTSTRAP
@@ -893,273 +930,519 @@ static const uint64_t USFM_Utf8Dfa[256] = {
 // USFM_CODEGEN marker_table start
 /* USFM_CODEGEN_COMMENT --------------------------------------------------- *
  * NOTE: This code is generated via codegen. Please do not modify manually!
- * Last generated: 2026-11-15 04:51:53 GMT
- * Hash: 9d645bb9
+ * Last generated: 2026-11-27 04:57:35 GMT
+ * Hash: 3539e302
  * USFM_CODEGEN_COMMENT --------------------------------------------------- */
 #define USFM_MARKER_NAME_MAX 9u
-#define USFM_MARKER_HASH_SEED 0xabc60b4cu
-#define USFM_MARKER_SLOT_COUNT 1149u
-static const USFM_MarkerRow USFM_MarkerRows[186] = {
-    { "id", 2, USFM_ROLE_ID, 0, USFM_MP_ARG_WORD, USFM_M_ID },
-    { "usfm", 4, USFM_ROLE_HEADER, 0, USFM_MP_ARG_WORD, USFM_M_USFM },
-    { "ide", 3, USFM_ROLE_HEADER, 0, 0, USFM_M_IDE },
-    { "h", 1, USFM_ROLE_HEADER, 0, 0, USFM_M_H },
-    { "toc", 3, USFM_ROLE_HEADER, 0, 0, USFM_M_TOC },
-    { "toca", 4, USFM_ROLE_HEADER, 0, 0, USFM_M_TOCA },
-    { "sts", 3, USFM_ROLE_HEADER, 0, 0, USFM_M_STS },
-    { "c", 1, USFM_ROLE_CHAPTER, 0, USFM_MP_ARG_WORD, USFM_M_C },
-    { "ca", 2, USFM_ROLE_CHAR, 0, 0, USFM_M_CA },
-    { "cp", 2, USFM_ROLE_PARA, 0, 0, USFM_M_CP },
-    { "v", 1, USFM_ROLE_VERSE, 0, USFM_MP_ARG_WORD, USFM_M_V },
-    { "va", 2, USFM_ROLE_CHAR, 0, 0, USFM_M_VA },
-    { "vp", 2, USFM_ROLE_CHAR, 0, 0, USFM_M_VP },
-    { "b", 1, USFM_ROLE_PARA, 0, 0, USFM_M_B },
-    { "cd", 2, USFM_ROLE_PARA, 0, USFM_MP_HEADING, USFM_M_CD },
-    { "cl", 2, USFM_ROLE_PARA, 0, USFM_MP_HEADING, USFM_M_CL },
-    { "cls", 3, USFM_ROLE_PARA, 0, 0, USFM_M_CLS },
-    { "d", 1, USFM_ROLE_PARA, 0, 0, USFM_M_D },
-    { "ib", 2, USFM_ROLE_PARA, 0, 0, USFM_M_IB },
-    { "ie", 2, USFM_ROLE_PARA, 0, 0, USFM_M_IE },
-    { "iex", 3, USFM_ROLE_PARA, 0, 0, USFM_M_IEX },
-    { "ili", 3, USFM_ROLE_PARA, 0, 0, USFM_M_ILI },
-    { "im", 2, USFM_ROLE_PARA, 0, 0, USFM_M_IM },
-    { "imi", 3, USFM_ROLE_PARA, 0, 0, USFM_M_IMI },
-    { "imq", 3, USFM_ROLE_PARA, 0, 0, USFM_M_IMQ },
-    { "imt", 3, USFM_ROLE_PARA, 0, USFM_MP_HEADING, USFM_M_IMT },
-    { "imte", 4, USFM_ROLE_PARA, 0, USFM_MP_HEADING, USFM_M_IMTE },
-    { "io", 2, USFM_ROLE_PARA, 0, 0, USFM_M_IO },
-    { "iot", 3, USFM_ROLE_PARA, 0, USFM_MP_HEADING, USFM_M_IOT },
-    { "ip", 2, USFM_ROLE_PARA, 0, 0, USFM_M_IP },
-    { "ipc", 3, USFM_ROLE_PARA, 0, 0, USFM_M_IPC },
-    { "ipi", 3, USFM_ROLE_PARA, 0, 0, USFM_M_IPI },
-    { "ipq", 3, USFM_ROLE_PARA, 0, 0, USFM_M_IPQ },
-    { "ipr", 3, USFM_ROLE_PARA, 0, 0, USFM_M_IPR },
-    { "iq", 2, USFM_ROLE_PARA, 0, 0, USFM_M_IQ },
-    { "is", 2, USFM_ROLE_PARA, 0, USFM_MP_HEADING, USFM_M_IS },
-    { "k1", 2, USFM_ROLE_PARA, 1, 0, USFM_M_K },
-    { "k2", 2, USFM_ROLE_PARA, 2, 0, USFM_M_K },
-    { "lf", 2, USFM_ROLE_PARA, 0, 0, USFM_M_LF },
-    { "lh", 2, USFM_ROLE_PARA, 0, 0, USFM_M_LH },
-    { "li", 2, USFM_ROLE_PARA, 0, 0, USFM_M_LI },
-    { "lim", 3, USFM_ROLE_PARA, 0, 0, USFM_M_LIM },
-    { "lit", 3, USFM_ROLE_PARA, 0, 0, USFM_M_LIT },
-    { "m", 1, USFM_ROLE_PARA, 0, 0, USFM_M_M },
-    { "mi", 2, USFM_ROLE_PARA, 0, 0, USFM_M_MI },
-    { "mr", 2, USFM_ROLE_PARA, 0, USFM_MP_HEADING, USFM_M_MR },
-    { "ms", 2, USFM_ROLE_PARA, 0, USFM_MP_HEADING, USFM_M_MS },
-    { "mt", 2, USFM_ROLE_PARA, 0, USFM_MP_HEADING, USFM_M_MT },
-    { "mte", 3, USFM_ROLE_PARA, 0, USFM_MP_HEADING, USFM_M_MTE },
-    { "nb", 2, USFM_ROLE_PARA, 0, 0, USFM_M_NB },
-    { "p", 1, USFM_ROLE_PARA, 0, 0, USFM_M_P },
-    { "pb", 2, USFM_ROLE_PARA, 0, 0, USFM_M_PB },
-    { "pc", 2, USFM_ROLE_PARA, 0, 0, USFM_M_PC },
-    { "pi", 2, USFM_ROLE_PARA, 0, 0, USFM_M_PI },
-    { "pm", 2, USFM_ROLE_PARA, 0, 0, USFM_M_PM },
-    { "pmc", 3, USFM_ROLE_PARA, 0, 0, USFM_M_PMC },
-    { "pmo", 3, USFM_ROLE_PARA, 0, 0, USFM_M_PMO },
-    { "pmr", 3, USFM_ROLE_PARA, 0, 0, USFM_M_PMR },
-    { "po", 2, USFM_ROLE_PARA, 0, 0, USFM_M_PO },
-    { "pr", 2, USFM_ROLE_PARA, 0, 0, USFM_M_PR },
-    { "q", 1, USFM_ROLE_PARA, 0, 0, USFM_M_Q },
-    { "qa", 2, USFM_ROLE_PARA, 0, USFM_MP_HEADING, USFM_M_QA },
-    { "qc", 2, USFM_ROLE_PARA, 0, 0, USFM_M_QC },
-    { "qd", 2, USFM_ROLE_PARA, 0, 0, USFM_M_QD },
-    { "qm", 2, USFM_ROLE_PARA, 0, 0, USFM_M_QM },
-    { "qr", 2, USFM_ROLE_PARA, 0, 0, USFM_M_QR },
-    { "r", 1, USFM_ROLE_PARA, 0, USFM_MP_HEADING, USFM_M_R },
-    { "rem", 3, USFM_ROLE_PARA, 0, 0, USFM_M_REM },
-    { "s", 1, USFM_ROLE_PARA, 0, USFM_MP_HEADING, USFM_M_S },
-    { "sd", 2, USFM_ROLE_PARA, 0, USFM_MP_HEADING, USFM_M_SD },
-    { "sp", 2, USFM_ROLE_PARA, 0, USFM_MP_HEADING, USFM_M_SP },
-    { "sr", 2, USFM_ROLE_PARA, 0, USFM_MP_HEADING, USFM_M_SR },
-    { "tr", 2, USFM_ROLE_ROW, 0, 0, USFM_M_TR },
-    { "add", 3, USFM_ROLE_CHAR, 0, 0, USFM_M_ADD },
-    { "bd", 2, USFM_ROLE_CHAR, 0, 0, USFM_M_BD },
-    { "bdit", 4, USFM_ROLE_CHAR, 0, 0, USFM_M_BDIT },
-    { "bk", 2, USFM_ROLE_CHAR, 0, 0, USFM_M_BK },
-    { "dc", 2, USFM_ROLE_CHAR, 0, 0, USFM_M_DC },
-    { "em", 2, USFM_ROLE_CHAR, 0, 0, USFM_M_EM },
-    { "fm", 2, USFM_ROLE_CHAR, 0, 0, USFM_M_FM },
-    { "fv", 2, USFM_ROLE_CHAR, 0, 0, USFM_M_FV },
-    { "ior", 3, USFM_ROLE_CHAR, 0, 0, USFM_M_IOR },
-    { "iqt", 3, USFM_ROLE_CHAR, 0, 0, USFM_M_IQT },
-    { "it", 2, USFM_ROLE_CHAR, 0, 0, USFM_M_IT },
-    { "jmp", 3, USFM_ROLE_CHAR, 0, 0, USFM_M_JMP },
-    { "k", 1, USFM_ROLE_CHAR, 0, 0, USFM_M_K },
-    { "lik", 3, USFM_ROLE_CHAR, 0, 0, USFM_M_LIK },
-    { "litl", 4, USFM_ROLE_CHAR, 0, 0, USFM_M_LITL },
-    { "liv", 3, USFM_ROLE_CHAR, 0, 0, USFM_M_LIV },
-    { "nd", 2, USFM_ROLE_CHAR, 0, 0, USFM_M_ND },
-    { "no", 2, USFM_ROLE_CHAR, 0, 0, USFM_M_NO },
-    { "ord", 3, USFM_ROLE_CHAR, 0, 0, USFM_M_ORD },
-    { "pn", 2, USFM_ROLE_CHAR, 0, 0, USFM_M_PN },
-    { "png", 3, USFM_ROLE_CHAR, 0, 0, USFM_M_PNG },
-    { "qac", 3, USFM_ROLE_CHAR, 0, 0, USFM_M_QAC },
-    { "qs", 2, USFM_ROLE_CHAR, 0, 0, USFM_M_QS },
-    { "qt", 2, USFM_ROLE_CHAR, 0, 0, USFM_M_QT },
-    { "rb", 2, USFM_ROLE_CHAR, 0, 0, USFM_M_RB },
-    { "ref", 3, USFM_ROLE_CHAR, 0, 0, USFM_M_REF },
-    { "rq", 2, USFM_ROLE_CHAR, 0, 0, USFM_M_RQ },
-    { "sc", 2, USFM_ROLE_CHAR, 0, 0, USFM_M_SC },
-    { "sig", 3, USFM_ROLE_CHAR, 0, 0, USFM_M_SIG },
-    { "sls", 3, USFM_ROLE_CHAR, 0, 0, USFM_M_SLS },
-    { "sup", 3, USFM_ROLE_CHAR, 0, 0, USFM_M_SUP },
-    { "tl", 2, USFM_ROLE_CHAR, 0, 0, USFM_M_TL },
-    { "w", 1, USFM_ROLE_CHAR, 0, 0, USFM_M_W },
-    { "wa", 2, USFM_ROLE_CHAR, 0, 0, USFM_M_WA },
-    { "wg", 2, USFM_ROLE_CHAR, 0, 0, USFM_M_WG },
-    { "wh", 2, USFM_ROLE_CHAR, 0, 0, USFM_M_WH },
-    { "wj", 2, USFM_ROLE_CHAR, 0, 0, USFM_M_WJ },
-    { "ef", 2, USFM_ROLE_NOTE, 0, USFM_MP_ARG_WORD, USFM_M_EF },
-    { "efe", 3, USFM_ROLE_NOTE, 0, USFM_MP_ARG_WORD, USFM_M_EFE },
-    { "ex", 2, USFM_ROLE_NOTE, 0, USFM_MP_ARG_WORD, USFM_M_EX },
-    { "f", 1, USFM_ROLE_NOTE, 0, USFM_MP_ARG_WORD, USFM_M_F },
-    { "fe", 2, USFM_ROLE_NOTE, 0, USFM_MP_ARG_WORD, USFM_M_FE },
-    { "x", 1, USFM_ROLE_NOTE, 0, USFM_MP_ARG_WORD, USFM_M_X },
-    { "fk", 2, USFM_ROLE_NOTE_PART, 0, 0, USFM_M_FK },
-    { "fl", 2, USFM_ROLE_NOTE_PART, 0, 0, USFM_M_FL },
-    { "fp", 2, USFM_ROLE_NOTE_PART, 0, 0, USFM_M_FP },
-    { "fq", 2, USFM_ROLE_NOTE_PART, 0, 0, USFM_M_FQ },
-    { "fqa", 3, USFM_ROLE_NOTE_PART, 0, 0, USFM_M_FQA },
-    { "fr", 2, USFM_ROLE_NOTE_PART, 0, 0, USFM_M_FR },
-    { "ft", 2, USFM_ROLE_NOTE_PART, 0, 0, USFM_M_FT },
-    { "fw", 2, USFM_ROLE_NOTE_PART, 0, 0, USFM_M_FW },
-    { "xk", 2, USFM_ROLE_NOTE_PART, 0, 0, USFM_M_XK },
-    { "xnt", 3, USFM_ROLE_NOTE_PART, 0, 0, USFM_M_XNT },
-    { "xo", 2, USFM_ROLE_NOTE_PART, 0, 0, USFM_M_XO },
-    { "xop", 3, USFM_ROLE_NOTE_PART, 0, 0, USFM_M_XOP },
-    { "xot", 3, USFM_ROLE_NOTE_PART, 0, 0, USFM_M_XOT },
-    { "xq", 2, USFM_ROLE_NOTE_PART, 0, 0, USFM_M_XQ },
-    { "xt", 2, USFM_ROLE_NOTE_PART, 0, 0, USFM_M_XT },
-    { "xta", 3, USFM_ROLE_NOTE_PART, 0, 0, USFM_M_XTA },
-    { "tc", 2, USFM_ROLE_CELL, 0, 0, USFM_M_TC },
-    { "tcc", 3, USFM_ROLE_CELL, 0, 0, USFM_M_TCC },
-    { "tcr", 3, USFM_ROLE_CELL, 0, 0, USFM_M_TCR },
-    { "th", 2, USFM_ROLE_CELL, 0, 0, USFM_M_TH },
-    { "thc", 3, USFM_ROLE_CELL, 0, 0, USFM_M_THC },
-    { "thr", 3, USFM_ROLE_CELL, 0, 0, USFM_M_THR },
-    { "ts", 2, USFM_ROLE_MILESTONE, 0, 0, USFM_M_TS },
-    { "cat", 3, USFM_ROLE_CHAR, 0, 0, USFM_M_CAT },
-    { "esb", 3, USFM_ROLE_SIDEBAR, 0, 0, USFM_M_ESB },
-    { "esbe", 4, USFM_ROLE_SIDEBAR_END, 0, 0, USFM_M_ESBE },
-    { "fig", 3, USFM_ROLE_FIGURE, 0, 0, USFM_M_FIG },
-    { "periph", 6, USFM_ROLE_PERIPH, 0, USFM_MP_ARG_LINE, USFM_M_PERIPH },
-    { "addpn", 5, USFM_ROLE_CHAR, 0, 0, USFM_M_ADDPN },
-    { "fdc", 3, USFM_ROLE_NOTE_PART, 0, 0, USFM_M_FDC },
-    { "fs", 2, USFM_ROLE_NOTE_PART, 0, 0, USFM_M_FS },
-    { "ph", 2, USFM_ROLE_PARA, 0, 0, USFM_M_PH },
-    { "phi", 3, USFM_ROLE_PARA, 0, 0, USFM_M_PHI },
-    { "pro", 3, USFM_ROLE_CHAR, 0, 0, USFM_M_PRO },
-    { "xdc", 3, USFM_ROLE_NOTE_PART, 0, 0, USFM_M_XDC },
-    { "conc", 4, USFM_ROLE_PARA, 0, 0, USFM_M_CONC },
-    { "cov", 3, USFM_ROLE_PARA, 0, 0, USFM_M_COV },
-    { "glo", 3, USFM_ROLE_PARA, 0, 0, USFM_M_GLO },
-    { "idx", 3, USFM_ROLE_PARA, 0, 0, USFM_M_IDX },
-    { "intro", 5, USFM_ROLE_PARA, 0, 0, USFM_M_INTRO },
-    { "maps", 4, USFM_ROLE_PARA, 0, 0, USFM_M_MAPS },
-    { "pref", 4, USFM_ROLE_PARA, 0, 0, USFM_M_PREF },
-    { "ps", 2, USFM_ROLE_PARA, 0, 0, USFM_M_PS },
-    { "psi", 3, USFM_ROLE_PARA, 0, 0, USFM_M_PSI },
-    { "pub", 3, USFM_ROLE_PARA, 0, 0, USFM_M_PUB },
-    { "pubinfo", 7, USFM_ROLE_PARA, 0, 0, USFM_M_PUBINFO },
-    { "spine", 5, USFM_ROLE_PARA, 0, 0, USFM_M_SPINE },
-    { "wr", 2, USFM_ROLE_CHAR, 0, 0, USFM_M_WR },
-    { "efm", 3, USFM_ROLE_NOTE_PART, 0, 0, USFM_M_EFM },
-    { "ndx", 3, USFM_ROLE_CHAR, 0, 0, USFM_M_NDX },
-    { "xtSee", 5, USFM_ROLE_NOTE_PART, 0, 0, USFM_M_XTSEE },
-    { "xtSeeAlso", 9, USFM_ROLE_NOTE_PART, 0, 0, USFM_M_XTSEEALSO },
-    { "erq", 3, USFM_ROLE_PARA, 0, 0, USFM_M_ERQ },
-    { "erqe", 4, USFM_ROLE_PARA, 0, 0, USFM_M_ERQE },
-    { "mse", 3, USFM_ROLE_PARA, 0, USFM_MP_HEADING, USFM_M_MSE },
-    { "ms2e", 4, USFM_ROLE_PARA, 2, USFM_MP_HEADING, USFM_M_MSE },
-    { "ms3e", 4, USFM_ROLE_PARA, 3, USFM_MP_HEADING, USFM_M_MSE },
-    { "restore", 7, USFM_ROLE_PARA, 0, 0, USFM_M_RESTORE },
-    { "s1e", 3, USFM_ROLE_PARA, 1, USFM_MP_HEADING, USFM_M_SE },
-    { "s2e", 3, USFM_ROLE_PARA, 2, USFM_MP_HEADING, USFM_M_SE },
-    { "s3e", 3, USFM_ROLE_PARA, 3, USFM_MP_HEADING, USFM_M_SE },
-    { "s4e", 3, USFM_ROLE_PARA, 4, USFM_MP_HEADING, USFM_M_SE },
-    { "ilit", 4, USFM_ROLE_PARA, 0, 0, USFM_M_ILIT },
-    { "list", 4, USFM_ROLE_MILESTONE, 0, 0, USFM_M_LIST },
-    { "pl", 2, USFM_ROLE_PARA, 0, 0, USFM_M_PL },
-    { "t", 1, USFM_ROLE_MILESTONE, 0, 0, USFM_M_T },
-    { "ta", 2, USFM_ROLE_CHAR, 0, 0, USFM_M_TA },
-    { "table", 5, USFM_ROLE_MILESTONE, 0, 0, USFM_M_TABLE },
-    { "vid", 3, USFM_ROLE_MILESTONE, 0, 0, USFM_M_VID },
-    { "wl", 2, USFM_ROLE_CHAR, 0, 0, USFM_M_WL },
+#define USFM_MARKER_HASH_SEED UINT64_C(0x9a327bcc589beb1d)
+#define USFM_MARKER_SLOT_BITS 11u
+#define USFM_MARKER_SLOT_COUNT 2048u
+static const uint64_t USFM_MarkerKeys[186] = {
+    UINT64_C(0x0000000000006469), /* id */
+    UINT64_C(0x000000006d667375), /* usfm */
+    UINT64_C(0x0000000000656469), /* ide */
+    UINT64_C(0x0000000000000068), /* h */
+    UINT64_C(0x0000000000636f74), /* toc */
+    UINT64_C(0x0000000061636f74), /* toca */
+    UINT64_C(0x0000000000737473), /* sts */
+    UINT64_C(0x0000000000000063), /* c */
+    UINT64_C(0x0000000000006163), /* ca */
+    UINT64_C(0x0000000000007063), /* cp */
+    UINT64_C(0x0000000000000076), /* v */
+    UINT64_C(0x0000000000006176), /* va */
+    UINT64_C(0x0000000000007076), /* vp */
+    UINT64_C(0x0000000000000062), /* b */
+    UINT64_C(0x0000000000006463), /* cd */
+    UINT64_C(0x0000000000006c63), /* cl */
+    UINT64_C(0x0000000000736c63), /* cls */
+    UINT64_C(0x0000000000000064), /* d */
+    UINT64_C(0x0000000000006269), /* ib */
+    UINT64_C(0x0000000000006569), /* ie */
+    UINT64_C(0x0000000000786569), /* iex */
+    UINT64_C(0x0000000000696c69), /* ili */
+    UINT64_C(0x0000000000006d69), /* im */
+    UINT64_C(0x0000000000696d69), /* imi */
+    UINT64_C(0x0000000000716d69), /* imq */
+    UINT64_C(0x0000000000746d69), /* imt */
+    UINT64_C(0x0000000065746d69), /* imte */
+    UINT64_C(0x0000000000006f69), /* io */
+    UINT64_C(0x0000000000746f69), /* iot */
+    UINT64_C(0x0000000000007069), /* ip */
+    UINT64_C(0x0000000000637069), /* ipc */
+    UINT64_C(0x0000000000697069), /* ipi */
+    UINT64_C(0x0000000000717069), /* ipq */
+    UINT64_C(0x0000000000727069), /* ipr */
+    UINT64_C(0x0000000000007169), /* iq */
+    UINT64_C(0x0000000000007369), /* is */
+    UINT64_C(0x000000000000316b), /* k1 */
+    UINT64_C(0x000000000000326b), /* k2 */
+    UINT64_C(0x000000000000666c), /* lf */
+    UINT64_C(0x000000000000686c), /* lh */
+    UINT64_C(0x000000000000696c), /* li */
+    UINT64_C(0x00000000006d696c), /* lim */
+    UINT64_C(0x000000000074696c), /* lit */
+    UINT64_C(0x000000000000006d), /* m */
+    UINT64_C(0x000000000000696d), /* mi */
+    UINT64_C(0x000000000000726d), /* mr */
+    UINT64_C(0x000000000000736d), /* ms */
+    UINT64_C(0x000000000000746d), /* mt */
+    UINT64_C(0x000000000065746d), /* mte */
+    UINT64_C(0x000000000000626e), /* nb */
+    UINT64_C(0x0000000000000070), /* p */
+    UINT64_C(0x0000000000006270), /* pb */
+    UINT64_C(0x0000000000006370), /* pc */
+    UINT64_C(0x0000000000006970), /* pi */
+    UINT64_C(0x0000000000006d70), /* pm */
+    UINT64_C(0x0000000000636d70), /* pmc */
+    UINT64_C(0x00000000006f6d70), /* pmo */
+    UINT64_C(0x0000000000726d70), /* pmr */
+    UINT64_C(0x0000000000006f70), /* po */
+    UINT64_C(0x0000000000007270), /* pr */
+    UINT64_C(0x0000000000000071), /* q */
+    UINT64_C(0x0000000000006171), /* qa */
+    UINT64_C(0x0000000000006371), /* qc */
+    UINT64_C(0x0000000000006471), /* qd */
+    UINT64_C(0x0000000000006d71), /* qm */
+    UINT64_C(0x0000000000007271), /* qr */
+    UINT64_C(0x0000000000000072), /* r */
+    UINT64_C(0x00000000006d6572), /* rem */
+    UINT64_C(0x0000000000000073), /* s */
+    UINT64_C(0x0000000000006473), /* sd */
+    UINT64_C(0x0000000000007073), /* sp */
+    UINT64_C(0x0000000000007273), /* sr */
+    UINT64_C(0x0000000000007274), /* tr */
+    UINT64_C(0x0000000000646461), /* add */
+    UINT64_C(0x0000000000006462), /* bd */
+    UINT64_C(0x0000000074696462), /* bdit */
+    UINT64_C(0x0000000000006b62), /* bk */
+    UINT64_C(0x0000000000006364), /* dc */
+    UINT64_C(0x0000000000006d65), /* em */
+    UINT64_C(0x0000000000006d66), /* fm */
+    UINT64_C(0x0000000000007666), /* fv */
+    UINT64_C(0x0000000000726f69), /* ior */
+    UINT64_C(0x0000000000747169), /* iqt */
+    UINT64_C(0x0000000000007469), /* it */
+    UINT64_C(0x0000000000706d6a), /* jmp */
+    UINT64_C(0x000000000000006b), /* k */
+    UINT64_C(0x00000000006b696c), /* lik */
+    UINT64_C(0x000000006c74696c), /* litl */
+    UINT64_C(0x000000000076696c), /* liv */
+    UINT64_C(0x000000000000646e), /* nd */
+    UINT64_C(0x0000000000006f6e), /* no */
+    UINT64_C(0x000000000064726f), /* ord */
+    UINT64_C(0x0000000000006e70), /* pn */
+    UINT64_C(0x0000000000676e70), /* png */
+    UINT64_C(0x0000000000636171), /* qac */
+    UINT64_C(0x0000000000007371), /* qs */
+    UINT64_C(0x0000000000007471), /* qt */
+    UINT64_C(0x0000000000006272), /* rb */
+    UINT64_C(0x0000000000666572), /* ref */
+    UINT64_C(0x0000000000007172), /* rq */
+    UINT64_C(0x0000000000006373), /* sc */
+    UINT64_C(0x0000000000676973), /* sig */
+    UINT64_C(0x0000000000736c73), /* sls */
+    UINT64_C(0x0000000000707573), /* sup */
+    UINT64_C(0x0000000000006c74), /* tl */
+    UINT64_C(0x0000000000000077), /* w */
+    UINT64_C(0x0000000000006177), /* wa */
+    UINT64_C(0x0000000000006777), /* wg */
+    UINT64_C(0x0000000000006877), /* wh */
+    UINT64_C(0x0000000000006a77), /* wj */
+    UINT64_C(0x0000000000006665), /* ef */
+    UINT64_C(0x0000000000656665), /* efe */
+    UINT64_C(0x0000000000007865), /* ex */
+    UINT64_C(0x0000000000000066), /* f */
+    UINT64_C(0x0000000000006566), /* fe */
+    UINT64_C(0x0000000000000078), /* x */
+    UINT64_C(0x0000000000006b66), /* fk */
+    UINT64_C(0x0000000000006c66), /* fl */
+    UINT64_C(0x0000000000007066), /* fp */
+    UINT64_C(0x0000000000007166), /* fq */
+    UINT64_C(0x0000000000617166), /* fqa */
+    UINT64_C(0x0000000000007266), /* fr */
+    UINT64_C(0x0000000000007466), /* ft */
+    UINT64_C(0x0000000000007766), /* fw */
+    UINT64_C(0x0000000000006b78), /* xk */
+    UINT64_C(0x0000000000746e78), /* xnt */
+    UINT64_C(0x0000000000006f78), /* xo */
+    UINT64_C(0x0000000000706f78), /* xop */
+    UINT64_C(0x0000000000746f78), /* xot */
+    UINT64_C(0x0000000000007178), /* xq */
+    UINT64_C(0x0000000000007478), /* xt */
+    UINT64_C(0x0000000000617478), /* xta */
+    UINT64_C(0x0000000000006374), /* tc */
+    UINT64_C(0x0000000000636374), /* tcc */
+    UINT64_C(0x0000000000726374), /* tcr */
+    UINT64_C(0x0000000000006874), /* th */
+    UINT64_C(0x0000000000636874), /* thc */
+    UINT64_C(0x0000000000726874), /* thr */
+    UINT64_C(0x0000000000007374), /* ts */
+    UINT64_C(0x0000000000746163), /* cat */
+    UINT64_C(0x0000000000627365), /* esb */
+    UINT64_C(0x0000000065627365), /* esbe */
+    UINT64_C(0x0000000000676966), /* fig */
+    UINT64_C(0x0000687069726570), /* periph */
+    UINT64_C(0x0000006e70646461), /* addpn */
+    UINT64_C(0x0000000000636466), /* fdc */
+    UINT64_C(0x0000000000007366), /* fs */
+    UINT64_C(0x0000000000006870), /* ph */
+    UINT64_C(0x0000000000696870), /* phi */
+    UINT64_C(0x00000000006f7270), /* pro */
+    UINT64_C(0x0000000000636478), /* xdc */
+    UINT64_C(0x00000000636e6f63), /* conc */
+    UINT64_C(0x0000000000766f63), /* cov */
+    UINT64_C(0x00000000006f6c67), /* glo */
+    UINT64_C(0x0000000000786469), /* idx */
+    UINT64_C(0x0000006f72746e69), /* intro */
+    UINT64_C(0x000000007370616d), /* maps */
+    UINT64_C(0x0000000066657270), /* pref */
+    UINT64_C(0x0000000000007370), /* ps */
+    UINT64_C(0x0000000000697370), /* psi */
+    UINT64_C(0x0000000000627570), /* pub */
+    UINT64_C(0x006f666e69627570), /* pubinfo */
+    UINT64_C(0x000000656e697073), /* spine */
+    UINT64_C(0x0000000000007277), /* wr */
+    UINT64_C(0x00000000006d6665), /* efm */
+    UINT64_C(0x000000000078646e), /* ndx */
+    UINT64_C(0x0000006565537478), /* xtSee */
+    UINT64_C(0x736c416565537478), /* xtSeeAlso */
+    UINT64_C(0x0000000000717265), /* erq */
+    UINT64_C(0x0000000065717265), /* erqe */
+    UINT64_C(0x000000000065736d), /* mse */
+    UINT64_C(0x000000006532736d), /* ms2e */
+    UINT64_C(0x000000006533736d), /* ms3e */
+    UINT64_C(0x0065726f74736572), /* restore */
+    UINT64_C(0x0000000000653173), /* s1e */
+    UINT64_C(0x0000000000653273), /* s2e */
+    UINT64_C(0x0000000000653373), /* s3e */
+    UINT64_C(0x0000000000653473), /* s4e */
+    UINT64_C(0x0000000074696c69), /* ilit */
+    UINT64_C(0x000000007473696c), /* list */
+    UINT64_C(0x0000000000006c70), /* pl */
+    UINT64_C(0x0000000000000074), /* t */
+    UINT64_C(0x0000000000006174), /* ta */
+    UINT64_C(0x000000656c626174), /* table */
+    UINT64_C(0x0000000000646976), /* vid */
+    UINT64_C(0x0000000000006c77), /* wl */
 };
-static const uint8_t USFM_MarkerSlots[1149] = {
-    0, 115, 0, 0, 0, 0, 0, 0, 0, 0, 0, 17, 0, 52, 0, 147,
-    0, 0, 0, 0, 0, 100, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-    0, 0, 0, 0, 0, 0, 84, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-    0, 0, 0, 0, 0, 0, 0, 0, 0, 96, 0, 0, 0, 9, 0, 0,
-    0, 0, 0, 0, 3, 0, 0, 0, 139, 0, 0, 0, 0, 40, 0, 0,
-    0, 0, 0, 0, 43, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-    131, 69, 0, 0, 0, 0, 0, 0, 0, 0, 57, 0, 0, 0, 0, 182,
-    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-    0, 30, 0, 176, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 82,
-    0, 0, 0, 0, 0, 0, 0, 62, 0, 0, 0, 0, 0, 0, 0, 71,
-    0, 0, 0, 121, 0, 0, 183, 0, 0, 1, 160, 0, 0, 0, 13, 0,
-    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 7,
-    0, 0, 0, 0, 0, 0, 0, 70, 0, 114, 0, 0, 63, 0, 0, 68,
-    55, 0, 0, 0, 72, 0, 0, 0, 86, 168, 0, 133, 0, 0, 0, 0,
-    0, 0, 0, 0, 0, 0, 0, 0, 91, 0, 0, 0, 0, 39, 0, 0,
-    0, 162, 0, 0, 0, 151, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-    0, 0, 0, 0, 0, 59, 0, 154, 0, 0, 0, 0, 58, 0, 0, 0,
-    0, 0, 0, 0, 0, 0, 113, 77, 0, 0, 0, 103, 0, 0, 0, 0,
-    16, 169, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 45, 0, 0, 118,
-    0, 0, 0, 0, 0, 0, 158, 0, 0, 0, 0, 54, 0, 0, 0, 0,
-    0, 56, 0, 0, 0, 0, 0, 0, 0, 19, 0, 0, 0, 0, 0, 0,
-    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-    0, 142, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 179, 0, 0, 0,
-    0, 0, 123, 0, 0, 0, 0, 0, 0, 38, 0, 0, 0, 0, 0, 0,
-    0, 0, 0, 0, 0, 0, 0, 0, 0, 105, 0, 0, 0, 0, 0, 174,
-    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-    0, 0, 0, 0, 47, 0, 0, 0, 81, 0, 0, 0, 0, 0, 0, 0,
-    0, 185, 0, 159, 0, 0, 141, 0, 0, 178, 177, 0, 0, 97, 0, 0,
-    0, 0, 0, 0, 0, 74, 0, 0, 0, 0, 0, 0, 0, 0, 10, 0,
-    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 51, 0, 119, 0, 0,
-    0, 0, 0, 0, 0, 0, 5, 0, 0, 0, 108, 0, 0, 0, 0, 76,
-    0, 0, 0, 136, 0, 0, 15, 0, 11, 0, 0, 0, 0, 0, 0, 0,
-    0, 26, 0, 0, 0, 155, 0, 0, 0, 0, 78, 0, 0, 0, 0, 0,
-    165, 0, 0, 122, 166, 0, 0, 0, 0, 0, 0, 0, 0, 0, 150, 0,
-    107, 0, 0, 33, 0, 0, 89, 0, 0, 0, 135, 0, 23, 0, 0, 0,
-    0, 0, 0, 0, 14, 2, 0, 0, 0, 0, 0, 0, 0, 149, 0, 0,
-    0, 0, 0, 0, 0, 0, 53, 0, 0, 111, 0, 0, 0, 0, 0, 64,
-    0, 0, 4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 66, 0, 0,
-    134, 44, 28, 0, 0, 0, 0, 0, 0, 0, 0, 0, 73, 0, 0, 0,
-    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 25,
-    0, 0, 0, 0, 0, 0, 0, 0, 0, 180, 0, 0, 0, 0, 0, 126,
-    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-    0, 34, 0, 0, 85, 0, 41, 0, 0, 0, 0, 0, 127, 0, 0, 0,
-    0, 184, 0, 0, 153, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-    0, 0, 0, 0, 0, 0, 0, 31, 0, 0, 35, 0, 0, 83, 0, 0,
-    0, 98, 0, 0, 0, 0, 0, 163, 0, 0, 0, 0, 0, 27, 0, 128,
-    0, 94, 0, 0, 181, 0, 0, 22, 0, 0, 0, 99, 0, 0, 0, 0,
-    0, 0, 20, 186, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-    36, 0, 0, 0, 0, 0, 0, 125, 0, 0, 0, 0, 0, 144, 170, 0,
-    0, 0, 0, 0, 0, 130, 0, 0, 48, 93, 0, 0, 157, 0, 0, 0,
-    0, 0, 0, 0, 0, 0, 95, 0, 0, 0, 0, 88, 21, 0, 0, 0,
-    0, 102, 0, 0, 0, 0, 0, 0, 0, 0, 0, 104, 0, 0, 0, 0,
-    0, 0, 0, 0, 0, 61, 0, 0, 42, 0, 0, 0, 0, 173, 0, 148,
-    0, 0, 0, 67, 0, 0, 0, 0, 0, 156, 0, 0, 0, 109, 0, 0,
-    75, 0, 106, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-    0, 116, 0, 0, 0, 0, 0, 0, 80, 0, 0, 0, 0, 0, 0, 172,
-    0, 0, 0, 0, 0, 0, 0, 79, 0, 0, 12, 0, 37, 0, 0, 0,
-    0, 0, 0, 110, 0, 0, 0, 0, 0, 0, 143, 0, 90, 0, 8, 0,
-    0, 0, 0, 0, 0, 0, 49, 171, 0, 0, 0, 0, 0, 18, 112, 0,
-    101, 0, 0, 0, 0, 0, 129, 0, 46, 0, 140, 0, 0, 0, 0, 0,
-    0, 0, 32, 65, 0, 0, 0, 60, 0, 6, 0, 0, 0, 0, 0, 0,
-    0, 0, 145, 0, 0, 0, 164, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 132,
-    0, 124, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 161, 0, 0,
-    0, 29, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 138, 92,
-    0, 0, 0, 0, 146, 0, 0, 175, 152, 117, 0, 0, 0, 0, 24, 0,
-    0, 0, 0, 0, 0, 0, 120, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-    0, 0, 0, 0, 0, 0, 0, 167, 0, 0, 0, 0, 50, 0, 0, 0,
-    0, 0, 0, 87, 137, 0, 0, 0, 0, 0, 0, 0, 0,
+static const USFM_MarkerRow USFM_MarkerRows[186] = {
+    { 2, USFM_ROLE_ID, 0, USFM_MP_ARG_WORD, USFM_M_ID, 0, 0 }, /* id */
+    { 4, USFM_ROLE_HEADER, 0, USFM_MP_ARG_WORD, USFM_M_USFM, 0, 0 }, /* usfm */
+    { 3, USFM_ROLE_HEADER, 0, 0, USFM_M_IDE, 0, 0 }, /* ide */
+    { 1, USFM_ROLE_HEADER, 0, 0, USFM_M_H, 0, 0 }, /* h */
+    { 3, USFM_ROLE_HEADER, 0, 0, USFM_M_TOC, 0, 0 }, /* toc */
+    { 4, USFM_ROLE_HEADER, 0, 0, USFM_M_TOCA, 0, 0 }, /* toca */
+    { 3, USFM_ROLE_HEADER, 0, 0, USFM_M_STS, 0, 0 }, /* sts */
+    { 1, USFM_ROLE_CHAPTER, 0, USFM_MP_ARG_WORD, USFM_M_C, 0, 0 }, /* c */
+    { 2, USFM_ROLE_CHAR, 0, 0, USFM_M_CA, 0, 0 }, /* ca */
+    { 2, USFM_ROLE_PARA, 0, 0, USFM_M_CP, 0, 0 }, /* cp */
+    { 1, USFM_ROLE_VERSE, 0, USFM_MP_ARG_WORD, USFM_M_V, 0, 0 }, /* v */
+    { 2, USFM_ROLE_CHAR, 0, 0, USFM_M_VA, 0, 0 }, /* va */
+    { 2, USFM_ROLE_CHAR, 0, 0, USFM_M_VP, 0, 0 }, /* vp */
+    { 1, USFM_ROLE_PARA, 0, 0, USFM_M_B, 0, 0 }, /* b */
+    { 2, USFM_ROLE_PARA, 0, USFM_MP_HEADING, USFM_M_CD, 0, 0 }, /* cd */
+    { 2, USFM_ROLE_PARA, 0, USFM_MP_HEADING, USFM_M_CL, 0, 0 }, /* cl */
+    { 3, USFM_ROLE_PARA, 0, 0, USFM_M_CLS, 0, 0 }, /* cls */
+    { 1, USFM_ROLE_PARA, 0, 0, USFM_M_D, 0, 0 }, /* d */
+    { 2, USFM_ROLE_PARA, 0, 0, USFM_M_IB, 0, 0 }, /* ib */
+    { 2, USFM_ROLE_PARA, 0, 0, USFM_M_IE, 0, 0 }, /* ie */
+    { 3, USFM_ROLE_PARA, 0, 0, USFM_M_IEX, 0, 0 }, /* iex */
+    { 3, USFM_ROLE_PARA, 0, 0, USFM_M_ILI, 0, 0 }, /* ili */
+    { 2, USFM_ROLE_PARA, 0, 0, USFM_M_IM, 0, 0 }, /* im */
+    { 3, USFM_ROLE_PARA, 0, 0, USFM_M_IMI, 0, 0 }, /* imi */
+    { 3, USFM_ROLE_PARA, 0, 0, USFM_M_IMQ, 0, 0 }, /* imq */
+    { 3, USFM_ROLE_PARA, 0, USFM_MP_HEADING, USFM_M_IMT, 0, 0 }, /* imt */
+    { 4, USFM_ROLE_PARA, 0, USFM_MP_HEADING, USFM_M_IMTE, 0, 0 }, /* imte */
+    { 2, USFM_ROLE_PARA, 0, 0, USFM_M_IO, 0, 0 }, /* io */
+    { 3, USFM_ROLE_PARA, 0, USFM_MP_HEADING, USFM_M_IOT, 0, 0 }, /* iot */
+    { 2, USFM_ROLE_PARA, 0, 0, USFM_M_IP, 0, 0 }, /* ip */
+    { 3, USFM_ROLE_PARA, 0, 0, USFM_M_IPC, 0, 0 }, /* ipc */
+    { 3, USFM_ROLE_PARA, 0, 0, USFM_M_IPI, 0, 0 }, /* ipi */
+    { 3, USFM_ROLE_PARA, 0, 0, USFM_M_IPQ, 0, 0 }, /* ipq */
+    { 3, USFM_ROLE_PARA, 0, 0, USFM_M_IPR, 0, 0 }, /* ipr */
+    { 2, USFM_ROLE_PARA, 0, 0, USFM_M_IQ, 0, 0 }, /* iq */
+    { 2, USFM_ROLE_PARA, 0, USFM_MP_HEADING, USFM_M_IS, 0, 0 }, /* is */
+    { 2, USFM_ROLE_PARA, 1, 0, USFM_M_K, 0, 0 }, /* k1 */
+    { 2, USFM_ROLE_PARA, 2, 0, USFM_M_K, 0, 0 }, /* k2 */
+    { 2, USFM_ROLE_PARA, 0, 0, USFM_M_LF, 0, 0 }, /* lf */
+    { 2, USFM_ROLE_PARA, 0, 0, USFM_M_LH, 0, 0 }, /* lh */
+    { 2, USFM_ROLE_PARA, 0, 0, USFM_M_LI, 0, 0 }, /* li */
+    { 3, USFM_ROLE_PARA, 0, 0, USFM_M_LIM, 0, 0 }, /* lim */
+    { 3, USFM_ROLE_PARA, 0, 0, USFM_M_LIT, 0, 0 }, /* lit */
+    { 1, USFM_ROLE_PARA, 0, 0, USFM_M_M, 0, 0 }, /* m */
+    { 2, USFM_ROLE_PARA, 0, 0, USFM_M_MI, 0, 0 }, /* mi */
+    { 2, USFM_ROLE_PARA, 0, USFM_MP_HEADING, USFM_M_MR, 0, 0 }, /* mr */
+    { 2, USFM_ROLE_PARA, 0, USFM_MP_HEADING, USFM_M_MS, 0, 0 }, /* ms */
+    { 2, USFM_ROLE_PARA, 0, USFM_MP_HEADING, USFM_M_MT, 0, 0 }, /* mt */
+    { 3, USFM_ROLE_PARA, 0, USFM_MP_HEADING, USFM_M_MTE, 0, 0 }, /* mte */
+    { 2, USFM_ROLE_PARA, 0, 0, USFM_M_NB, 0, 0 }, /* nb */
+    { 1, USFM_ROLE_PARA, 0, 0, USFM_M_P, 0, 0 }, /* p */
+    { 2, USFM_ROLE_PARA, 0, 0, USFM_M_PB, 0, 0 }, /* pb */
+    { 2, USFM_ROLE_PARA, 0, 0, USFM_M_PC, 0, 0 }, /* pc */
+    { 2, USFM_ROLE_PARA, 0, 0, USFM_M_PI, 0, 0 }, /* pi */
+    { 2, USFM_ROLE_PARA, 0, 0, USFM_M_PM, 0, 0 }, /* pm */
+    { 3, USFM_ROLE_PARA, 0, 0, USFM_M_PMC, 0, 0 }, /* pmc */
+    { 3, USFM_ROLE_PARA, 0, 0, USFM_M_PMO, 0, 0 }, /* pmo */
+    { 3, USFM_ROLE_PARA, 0, 0, USFM_M_PMR, 0, 0 }, /* pmr */
+    { 2, USFM_ROLE_PARA, 0, 0, USFM_M_PO, 0, 0 }, /* po */
+    { 2, USFM_ROLE_PARA, 0, 0, USFM_M_PR, 0, 0 }, /* pr */
+    { 1, USFM_ROLE_PARA, 0, 0, USFM_M_Q, 0, 0 }, /* q */
+    { 2, USFM_ROLE_PARA, 0, USFM_MP_HEADING, USFM_M_QA, 0, 0 }, /* qa */
+    { 2, USFM_ROLE_PARA, 0, 0, USFM_M_QC, 0, 0 }, /* qc */
+    { 2, USFM_ROLE_PARA, 0, 0, USFM_M_QD, 0, 0 }, /* qd */
+    { 2, USFM_ROLE_PARA, 0, 0, USFM_M_QM, 0, 0 }, /* qm */
+    { 2, USFM_ROLE_PARA, 0, 0, USFM_M_QR, 0, 0 }, /* qr */
+    { 1, USFM_ROLE_PARA, 0, USFM_MP_HEADING, USFM_M_R, 0, 0 }, /* r */
+    { 3, USFM_ROLE_PARA, 0, 0, USFM_M_REM, 0, 0 }, /* rem */
+    { 1, USFM_ROLE_PARA, 0, USFM_MP_HEADING, USFM_M_S, 0, 0 }, /* s */
+    { 2, USFM_ROLE_PARA, 0, USFM_MP_HEADING, USFM_M_SD, 0, 0 }, /* sd */
+    { 2, USFM_ROLE_PARA, 0, USFM_MP_HEADING, USFM_M_SP, 0, 0 }, /* sp */
+    { 2, USFM_ROLE_PARA, 0, USFM_MP_HEADING, USFM_M_SR, 0, 0 }, /* sr */
+    { 2, USFM_ROLE_ROW, 0, 0, USFM_M_TR, 0, 0 }, /* tr */
+    { 3, USFM_ROLE_CHAR, 0, 0, USFM_M_ADD, 0, 0 }, /* add */
+    { 2, USFM_ROLE_CHAR, 0, 0, USFM_M_BD, 0, 0 }, /* bd */
+    { 4, USFM_ROLE_CHAR, 0, 0, USFM_M_BDIT, 0, 0 }, /* bdit */
+    { 2, USFM_ROLE_CHAR, 0, 0, USFM_M_BK, 0, 0 }, /* bk */
+    { 2, USFM_ROLE_CHAR, 0, 0, USFM_M_DC, 0, 0 }, /* dc */
+    { 2, USFM_ROLE_CHAR, 0, 0, USFM_M_EM, 0, 0 }, /* em */
+    { 2, USFM_ROLE_CHAR, 0, 0, USFM_M_FM, 0, 0 }, /* fm */
+    { 2, USFM_ROLE_CHAR, 0, 0, USFM_M_FV, 0, 0 }, /* fv */
+    { 3, USFM_ROLE_CHAR, 0, 0, USFM_M_IOR, 0, 0 }, /* ior */
+    { 3, USFM_ROLE_CHAR, 0, 0, USFM_M_IQT, 0, 0 }, /* iqt */
+    { 2, USFM_ROLE_CHAR, 0, 0, USFM_M_IT, 0, 0 }, /* it */
+    { 3, USFM_ROLE_CHAR, 0, 0, USFM_M_JMP, 0, 0 }, /* jmp */
+    { 1, USFM_ROLE_CHAR, 0, 0, USFM_M_K, 0, 0 }, /* k */
+    { 3, USFM_ROLE_CHAR, 0, 0, USFM_M_LIK, 0, 0 }, /* lik */
+    { 4, USFM_ROLE_CHAR, 0, 0, USFM_M_LITL, 0, 0 }, /* litl */
+    { 3, USFM_ROLE_CHAR, 0, 0, USFM_M_LIV, 0, 0 }, /* liv */
+    { 2, USFM_ROLE_CHAR, 0, 0, USFM_M_ND, 0, 0 }, /* nd */
+    { 2, USFM_ROLE_CHAR, 0, 0, USFM_M_NO, 0, 0 }, /* no */
+    { 3, USFM_ROLE_CHAR, 0, 0, USFM_M_ORD, 0, 0 }, /* ord */
+    { 2, USFM_ROLE_CHAR, 0, 0, USFM_M_PN, 0, 0 }, /* pn */
+    { 3, USFM_ROLE_CHAR, 0, 0, USFM_M_PNG, 0, 0 }, /* png */
+    { 3, USFM_ROLE_CHAR, 0, 0, USFM_M_QAC, 0, 0 }, /* qac */
+    { 2, USFM_ROLE_CHAR, 0, 0, USFM_M_QS, 0, 0 }, /* qs */
+    { 2, USFM_ROLE_CHAR, 0, 0, USFM_M_QT, 0, 0 }, /* qt */
+    { 2, USFM_ROLE_CHAR, 0, 0, USFM_M_RB, 0, 0 }, /* rb */
+    { 3, USFM_ROLE_CHAR, 0, 0, USFM_M_REF, 0, 0 }, /* ref */
+    { 2, USFM_ROLE_CHAR, 0, 0, USFM_M_RQ, 0, 0 }, /* rq */
+    { 2, USFM_ROLE_CHAR, 0, 0, USFM_M_SC, 0, 0 }, /* sc */
+    { 3, USFM_ROLE_CHAR, 0, 0, USFM_M_SIG, 0, 0 }, /* sig */
+    { 3, USFM_ROLE_CHAR, 0, 0, USFM_M_SLS, 0, 0 }, /* sls */
+    { 3, USFM_ROLE_CHAR, 0, 0, USFM_M_SUP, 0, 0 }, /* sup */
+    { 2, USFM_ROLE_CHAR, 0, 0, USFM_M_TL, 0, 0 }, /* tl */
+    { 1, USFM_ROLE_CHAR, 0, 0, USFM_M_W, 0, 0 }, /* w */
+    { 2, USFM_ROLE_CHAR, 0, 0, USFM_M_WA, 0, 0 }, /* wa */
+    { 2, USFM_ROLE_CHAR, 0, 0, USFM_M_WG, 0, 0 }, /* wg */
+    { 2, USFM_ROLE_CHAR, 0, 0, USFM_M_WH, 0, 0 }, /* wh */
+    { 2, USFM_ROLE_CHAR, 0, 0, USFM_M_WJ, 0, 0 }, /* wj */
+    { 2, USFM_ROLE_NOTE, 0, USFM_MP_ARG_WORD, USFM_M_EF, 0, 0 }, /* ef */
+    { 3, USFM_ROLE_NOTE, 0, USFM_MP_ARG_WORD, USFM_M_EFE, 0, 0 }, /* efe */
+    { 2, USFM_ROLE_NOTE, 0, USFM_MP_ARG_WORD, USFM_M_EX, 0, 0 }, /* ex */
+    { 1, USFM_ROLE_NOTE, 0, USFM_MP_ARG_WORD, USFM_M_F, 0, 0 }, /* f */
+    { 2, USFM_ROLE_NOTE, 0, USFM_MP_ARG_WORD, USFM_M_FE, 0, 0 }, /* fe */
+    { 1, USFM_ROLE_NOTE, 0, USFM_MP_ARG_WORD, USFM_M_X, 0, 0 }, /* x */
+    { 2, USFM_ROLE_NOTE_PART, 0, 0, USFM_M_FK, 0, 0 }, /* fk */
+    { 2, USFM_ROLE_NOTE_PART, 0, 0, USFM_M_FL, 0, 0 }, /* fl */
+    { 2, USFM_ROLE_NOTE_PART, 0, 0, USFM_M_FP, 0, 0 }, /* fp */
+    { 2, USFM_ROLE_NOTE_PART, 0, 0, USFM_M_FQ, 0, 0 }, /* fq */
+    { 3, USFM_ROLE_NOTE_PART, 0, 0, USFM_M_FQA, 0, 0 }, /* fqa */
+    { 2, USFM_ROLE_NOTE_PART, 0, 0, USFM_M_FR, 0, 0 }, /* fr */
+    { 2, USFM_ROLE_NOTE_PART, 0, 0, USFM_M_FT, 0, 0 }, /* ft */
+    { 2, USFM_ROLE_NOTE_PART, 0, 0, USFM_M_FW, 0, 0 }, /* fw */
+    { 2, USFM_ROLE_NOTE_PART, 0, 0, USFM_M_XK, 0, 0 }, /* xk */
+    { 3, USFM_ROLE_NOTE_PART, 0, 0, USFM_M_XNT, 0, 0 }, /* xnt */
+    { 2, USFM_ROLE_NOTE_PART, 0, 0, USFM_M_XO, 0, 0 }, /* xo */
+    { 3, USFM_ROLE_NOTE_PART, 0, 0, USFM_M_XOP, 0, 0 }, /* xop */
+    { 3, USFM_ROLE_NOTE_PART, 0, 0, USFM_M_XOT, 0, 0 }, /* xot */
+    { 2, USFM_ROLE_NOTE_PART, 0, 0, USFM_M_XQ, 0, 0 }, /* xq */
+    { 2, USFM_ROLE_NOTE_PART, 0, 0, USFM_M_XT, 0, 0 }, /* xt */
+    { 3, USFM_ROLE_NOTE_PART, 0, 0, USFM_M_XTA, 0, 0 }, /* xta */
+    { 2, USFM_ROLE_CELL, 0, 0, USFM_M_TC, 0, 0 }, /* tc */
+    { 3, USFM_ROLE_CELL, 0, 0, USFM_M_TCC, 0, 0 }, /* tcc */
+    { 3, USFM_ROLE_CELL, 0, 0, USFM_M_TCR, 0, 0 }, /* tcr */
+    { 2, USFM_ROLE_CELL, 0, 0, USFM_M_TH, 0, 0 }, /* th */
+    { 3, USFM_ROLE_CELL, 0, 0, USFM_M_THC, 0, 0 }, /* thc */
+    { 3, USFM_ROLE_CELL, 0, 0, USFM_M_THR, 0, 0 }, /* thr */
+    { 2, USFM_ROLE_MILESTONE, 0, 0, USFM_M_TS, 0, 0 }, /* ts */
+    { 3, USFM_ROLE_CHAR, 0, 0, USFM_M_CAT, 0, 0 }, /* cat */
+    { 3, USFM_ROLE_SIDEBAR, 0, 0, USFM_M_ESB, 0, 0 }, /* esb */
+    { 4, USFM_ROLE_SIDEBAR_END, 0, 0, USFM_M_ESBE, 0, 0 }, /* esbe */
+    { 3, USFM_ROLE_FIGURE, 0, 0, USFM_M_FIG, 0, 0 }, /* fig */
+    { 6, USFM_ROLE_PERIPH, 0, USFM_MP_ARG_LINE, USFM_M_PERIPH, 0, 0 }, /* periph */
+    { 5, USFM_ROLE_CHAR, 0, 0, USFM_M_ADDPN, 0, 0 }, /* addpn */
+    { 3, USFM_ROLE_NOTE_PART, 0, 0, USFM_M_FDC, 0, 0 }, /* fdc */
+    { 2, USFM_ROLE_NOTE_PART, 0, 0, USFM_M_FS, 0, 0 }, /* fs */
+    { 2, USFM_ROLE_PARA, 0, 0, USFM_M_PH, 0, 0 }, /* ph */
+    { 3, USFM_ROLE_PARA, 0, 0, USFM_M_PHI, 0, 0 }, /* phi */
+    { 3, USFM_ROLE_CHAR, 0, 0, USFM_M_PRO, 0, 0 }, /* pro */
+    { 3, USFM_ROLE_NOTE_PART, 0, 0, USFM_M_XDC, 0, 0 }, /* xdc */
+    { 4, USFM_ROLE_PARA, 0, 0, USFM_M_CONC, 0, 0 }, /* conc */
+    { 3, USFM_ROLE_PARA, 0, 0, USFM_M_COV, 0, 0 }, /* cov */
+    { 3, USFM_ROLE_PARA, 0, 0, USFM_M_GLO, 0, 0 }, /* glo */
+    { 3, USFM_ROLE_PARA, 0, 0, USFM_M_IDX, 0, 0 }, /* idx */
+    { 5, USFM_ROLE_PARA, 0, 0, USFM_M_INTRO, 0, 0 }, /* intro */
+    { 4, USFM_ROLE_PARA, 0, 0, USFM_M_MAPS, 0, 0 }, /* maps */
+    { 4, USFM_ROLE_PARA, 0, 0, USFM_M_PREF, 0, 0 }, /* pref */
+    { 2, USFM_ROLE_PARA, 0, 0, USFM_M_PS, 0, 0 }, /* ps */
+    { 3, USFM_ROLE_PARA, 0, 0, USFM_M_PSI, 0, 0 }, /* psi */
+    { 3, USFM_ROLE_PARA, 0, 0, USFM_M_PUB, 0, 0 }, /* pub */
+    { 7, USFM_ROLE_PARA, 0, 0, USFM_M_PUBINFO, 0, 0 }, /* pubinfo */
+    { 5, USFM_ROLE_PARA, 0, 0, USFM_M_SPINE, 0, 0 }, /* spine */
+    { 2, USFM_ROLE_CHAR, 0, 0, USFM_M_WR, 0, 0 }, /* wr */
+    { 3, USFM_ROLE_NOTE_PART, 0, 0, USFM_M_EFM, 0, 0 }, /* efm */
+    { 3, USFM_ROLE_CHAR, 0, 0, USFM_M_NDX, 0, 0 }, /* ndx */
+    { 5, USFM_ROLE_NOTE_PART, 0, 0, USFM_M_XTSEE, 0, 0 }, /* xtSee */
+    { 9, USFM_ROLE_NOTE_PART, 0, 0, USFM_M_XTSEEALSO, 111, 0 }, /* xtSeeAlso */
+    { 3, USFM_ROLE_PARA, 0, 0, USFM_M_ERQ, 0, 0 }, /* erq */
+    { 4, USFM_ROLE_PARA, 0, 0, USFM_M_ERQE, 0, 0 }, /* erqe */
+    { 3, USFM_ROLE_PARA, 0, USFM_MP_HEADING, USFM_M_MSE, 0, 0 }, /* mse */
+    { 4, USFM_ROLE_PARA, 2, USFM_MP_HEADING, USFM_M_MSE, 0, 0 }, /* ms2e */
+    { 4, USFM_ROLE_PARA, 3, USFM_MP_HEADING, USFM_M_MSE, 0, 0 }, /* ms3e */
+    { 7, USFM_ROLE_PARA, 0, 0, USFM_M_RESTORE, 0, 0 }, /* restore */
+    { 3, USFM_ROLE_PARA, 1, USFM_MP_HEADING, USFM_M_SE, 0, 0 }, /* s1e */
+    { 3, USFM_ROLE_PARA, 2, USFM_MP_HEADING, USFM_M_SE, 0, 0 }, /* s2e */
+    { 3, USFM_ROLE_PARA, 3, USFM_MP_HEADING, USFM_M_SE, 0, 0 }, /* s3e */
+    { 3, USFM_ROLE_PARA, 4, USFM_MP_HEADING, USFM_M_SE, 0, 0 }, /* s4e */
+    { 4, USFM_ROLE_PARA, 0, 0, USFM_M_ILIT, 0, 0 }, /* ilit */
+    { 4, USFM_ROLE_MILESTONE, 0, 0, USFM_M_LIST, 0, 0 }, /* list */
+    { 2, USFM_ROLE_PARA, 0, 0, USFM_M_PL, 0, 0 }, /* pl */
+    { 1, USFM_ROLE_MILESTONE, 0, 0, USFM_M_T, 0, 0 }, /* t */
+    { 2, USFM_ROLE_CHAR, 0, 0, USFM_M_TA, 0, 0 }, /* ta */
+    { 5, USFM_ROLE_MILESTONE, 0, 0, USFM_M_TABLE, 0, 0 }, /* table */
+    { 3, USFM_ROLE_MILESTONE, 0, 0, USFM_M_VID, 0, 0 }, /* vid */
+    { 2, USFM_ROLE_CHAR, 0, 0, USFM_M_WL, 0, 0 }, /* wl */
+};
+#define USFM_MARKER_SLOT_EMPTY 0xFFu
+static const uint8_t USFM_MarkerSlots[2048] = {
+    255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+    255, 255, 255, 255, 255, 255, 106, 255, 255, 255, 255, 30, 255, 255, 255, 255,
+    255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+    255, 255, 255, 255, 172, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+    255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 28, 255, 255, 255,
+    255, 255, 113, 255, 255, 255, 255, 255, 255, 143, 255, 255, 255, 255, 255, 255,
+    255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 85, 255, 255, 255, 255, 255,
+    255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 136, 255,
+    255, 255, 50, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 81,
+    255, 255, 255, 255, 128, 255, 255, 255, 255, 255, 133, 255, 255, 255, 255, 255,
+    255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+    255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+    255, 255, 255, 255, 255, 255, 161, 255, 255, 167, 255, 255, 255, 255, 255, 67,
+    255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+    123, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+    255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 121, 255, 255,
+    255, 255, 21, 255, 255, 35, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+    255, 15, 255, 255, 255, 255, 255, 255, 255, 79, 127, 255, 255, 255, 255, 255,
+    255, 255, 255, 255, 255, 255, 96, 255, 255, 255, 255, 255, 59, 255, 255, 255,
+    151, 255, 255, 156, 255, 255, 255, 255, 255, 255, 255, 255, 99, 110, 255, 255,
+    255, 255, 255, 255, 255, 255, 255, 255, 255, 54, 255, 255, 255, 255, 255, 255,
+    255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 0, 255, 255, 255, 255,
+    177, 255, 255, 255, 255, 255, 147, 255, 255, 255, 255, 255, 255, 255, 48, 255,
+    185, 255, 255, 89, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+    255, 255, 52, 255, 255, 255, 255, 255, 255, 24, 255, 69, 255, 107, 255, 255,
+    255, 255, 97, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+    255, 182, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+    255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+    255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+    255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 7, 255, 255,
+    255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+    255, 255, 255, 255, 255, 3, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+    255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 43, 255, 255,
+    255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+    255, 255, 255, 33, 255, 66, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+    255, 255, 255, 255, 255, 41, 255, 255, 255, 255, 255, 255, 255, 105, 255, 255,
+    255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+    255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+    255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+    255, 255, 255, 255, 255, 255, 255, 255, 86, 255, 103, 255, 84, 255, 255, 73,
+    255, 255, 255, 255, 255, 255, 137, 255, 255, 36, 255, 255, 255, 255, 255, 255,
+    146, 255, 255, 255, 255, 178, 23, 255, 255, 83, 255, 255, 255, 255, 255, 255,
+    255, 255, 134, 255, 255, 255, 255, 255, 255, 255, 255, 76, 255, 255, 255, 255,
+    255, 255, 255, 255, 255, 255, 27, 255, 45, 255, 255, 255, 255, 255, 255, 255,
+    158, 255, 255, 255, 255, 255, 255, 255, 255, 16, 255, 255, 255, 255, 90, 255,
+    255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 92, 255, 255,
+    255, 130, 255, 255, 255, 255, 255, 163, 255, 255, 255, 255, 255, 255, 12, 19,
+    255, 255, 255, 255, 255, 255, 255, 255, 38, 255, 53, 104, 255, 126, 179, 255,
+    255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+    255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 152,
+    255, 108, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 61, 255, 255, 255,
+    255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+    255, 255, 255, 255, 11, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+    255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+    255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 149, 255, 255, 255, 255,
+    255, 255, 255, 255, 82, 255, 255, 255, 255, 255, 255, 255, 255, 255, 120, 255,
+    255, 255, 255, 255, 255, 255, 255, 56, 255, 4, 255, 255, 255, 255, 255, 255,
+    255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+    255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+    255, 255, 255, 255, 155, 255, 255, 255, 255, 255, 255, 255, 255, 255, 164, 255,
+    255, 255, 255, 255, 255, 255, 87, 5, 181, 255, 255, 255, 255, 255, 255, 255,
+    255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+    255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+    255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+    255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 91, 255, 255, 255, 255,
+    255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 37, 255, 255,
+    255, 255, 255, 255, 122, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+    255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 75, 255, 255, 255, 255,
+    255, 255, 255, 255, 255, 255, 255, 255, 78, 255, 29, 255, 46, 255, 255, 255,
+    255, 255, 255, 255, 255, 255, 171, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+    255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 148, 255,
+    255, 58, 14, 72, 255, 255, 255, 255, 255, 70, 114, 255, 255, 255, 255, 255,
+    255, 6, 255, 255, 255, 44, 255, 255, 255, 255, 255, 255, 255, 255, 255, 183,
+    255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+    255, 255, 255, 255, 174, 255, 255, 255, 255, 255, 255, 255, 135, 255, 124, 255,
+    255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 101, 255, 255, 255, 255, 255,
+    255, 255, 255, 255, 255, 255, 255, 255, 255, 132, 255, 111, 255, 255, 255, 255,
+    255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+    255, 255, 255, 255, 255, 255, 255, 157, 255, 255, 2, 255, 255, 255, 255, 255,
+    255, 255, 255, 173, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+    255, 255, 255, 255, 255, 255, 88, 255, 255, 255, 255, 255, 13, 255, 255, 255,
+    255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 55, 255, 255, 255, 255,
+    255, 255, 255, 255, 25, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+    255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+    255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 42, 255, 139, 255, 255, 255,
+    255, 255, 255, 60, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+    255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 10, 255, 255, 255, 255,
+    255, 255, 255, 255, 255, 150, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+    255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+    255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+    255, 255, 112, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+    255, 255, 140, 255, 255, 255, 255, 255, 255, 255, 98, 255, 255, 255, 255, 255,
+    255, 255, 255, 255, 255, 255, 255, 255, 159, 255, 255, 255, 255, 255, 255, 255,
+    255, 255, 255, 255, 255, 118, 255, 255, 255, 255, 255, 160, 255, 34, 255, 47,
+    255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+    255, 255, 116, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 65, 255,
+    255, 255, 255, 255, 255, 255, 255, 138, 255, 255, 255, 255, 255, 255, 255, 255,
+    255, 255, 255, 255, 255, 142, 255, 255, 255, 255, 255, 64, 255, 255, 255, 39,
+    255, 255, 255, 255, 255, 129, 168, 255, 93, 255, 255, 255, 255, 255, 255, 255,
+    255, 255, 255, 18, 255, 255, 255, 255, 175, 255, 255, 255, 255, 255, 255, 255,
+    255, 255, 255, 255, 255, 32, 255, 255, 109, 255, 255, 49, 255, 255, 255, 255,
+    255, 255, 255, 255, 62, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+    255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 154, 255, 255, 255, 255,
+    255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+    255, 255, 255, 165, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+    255, 255, 255, 255, 255, 153, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+    255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 17,
+    255, 255, 255, 255, 255, 255, 255, 255, 145, 255, 255, 255, 255, 255, 255, 255,
+    255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+    255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+    255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 26, 255,
+    255, 255, 255, 255, 255, 255, 131, 68, 255, 255, 255, 255, 255, 255, 94, 255,
+    125, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 115, 255,
+    255, 255, 255, 166, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+    255, 255, 255, 57, 1, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+    255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+    255, 162, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 80, 255, 255, 255,
+    255, 255, 31, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+    9, 255, 255, 255, 255, 255, 255, 255, 255, 119, 255, 255, 255, 255, 255, 255,
+    255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 141, 255, 255, 255,
+    255, 255, 255, 255, 255, 117, 255, 255, 255, 255, 255, 255, 255, 255, 22, 255,
+    255, 255, 95, 184, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+    74, 71, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 77,
+    255, 255, 255, 40, 255, 180, 8, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+    255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 176, 255, 255, 255,
+    255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 170, 255, 255, 255, 255, 255,
+    255, 255, 102, 255, 255, 255, 255, 255, 63, 255, 255, 255, 255, 255, 51, 169,
+    144, 255, 255, 255, 255, 255, 255, 100, 255, 255, 255, 255, 255, 255, 255, 20,
 };
 // USFM_CODEGEN marker_table end
 
@@ -1355,27 +1638,45 @@ USFM_API const char *USFM_DiagnosticCode_GetMessage(uint16_t code)
                                              : "unknown diagnostic";
 }
 
+/* Forces inlining of the small scanner helpers the main scan loop and
+ * the parser's fast path share: without it the scalar build stops
+ * inlining them into usfm__scan_next_with (measured: 2-3% slower on
+ * plain text), of the token constructors (an outlined constructor
+ * saves and restores callee-saved registers on every token) and of the
+ * marker lookup. */
+#if defined(__GNUC__) || defined(__clang__)
+#  define USFM__INLINE static inline __attribute__((always_inline))
+#elif defined(_MSC_VER)
+#  define USFM__INLINE static __forceinline
+#else
+#  define USFM__INLINE static inline
+#endif
+
 /* ===== Marker lookup ===== */
 
+USFM_STATIC_ASSERT(marker_row_size, sizeof(USFM_MarkerRow) == 8);
+USFM_STATIC_ASSERT(marker_name_max, USFM_MARKER_NAME_MAX <= 9u);
+
 /* Returns the USFM_MarkerRows index of an exact key, or USFM_ROW_NONE.
- * Names are compared with a byte loop, not memcmp: they are at most
- * USFM_MARKER_NAME_MAX bytes, and a memcmp call in this hot path costs
- * more than the compare (about 2% of parse instructions on WEB). */
-static uint32_t usfm__marker_find(const char *name, uint32_t length)
+ * The name's key (one 8-byte load) is hashed to a slot, then compared
+ * with the slot's key (plus the 9th byte for 9-byte names): no pointer
+ * to a name string, no byte loop. `avail`
+ * (>= length) bytes are readable at `name`. */
+USFM__INLINE uint32_t usfm__marker_find(const char *name, uint32_t length, uint32_t avail)
 {
-    uint32_t slot, index, i;
+    uint32_t slot, index;
+    uint64_t key;
     const USFM_MarkerRow *row;
     if (length == 0 || length > USFM_MARKER_NAME_MAX) return USFM_ROW_NONE;
-    slot = usfm__marker_slot(usfm__marker_hash(name, length),
-                             USFM_MARKER_HASH_SEED, USFM_MARKER_SLOT_COUNT);
+    key = usfm__name_key(name, length, avail);
+    slot = usfm__marker_slot(usfm__marker_hash(key, length), USFM_MARKER_HASH_SEED,
+                             USFM_MARKER_SLOT_BITS);
     index = USFM_MarkerSlots[slot];
-    if (index == 0) return USFM_ROW_NONE;
-    row = &USFM_MarkerRows[index - 1];
-    if (row->name_length != length) return USFM_ROW_NONE;
-    for (i = 0; i < length; i++) {      /* bounded: length <= NAME_MAX */
-        if (row->name[i] != name[i]) return USFM_ROW_NONE;
-    }
-    return index - 1;
+    if (index == USFM_MARKER_SLOT_EMPTY) return USFM_ROW_NONE;
+    row = &USFM_MarkerRows[index];
+    if (row->name_length != length || USFM_MarkerKeys[index] != key) return USFM_ROW_NONE;
+    if (length > 8u && (uint8_t)name[8] != row->tail) return USFM_ROW_NONE;
+    return index;
 }
 
 /* A token plus what the parser needs about its marker. 20 bytes, built
@@ -1409,14 +1710,16 @@ static uint32_t usfm__tok_name_offset(const USFM_ScanToken *t)
 }
 
 /* Sets t->row and t->tok.marker (each written once) from a marker name
- * and returns its level / milestone bits for t->tok.level_flags. Tries
- * the full name first (k1, s1e), then base letters + level digits + optional -s / -e /
+ * and returns its level / milestone bits for t->tok.level_flags. `avail`
+ * (>= length) bytes are readable at `name`. Tries the full name first
+ * (k1, s1e), then base letters + level digits + optional -s / -e /
  * -<digits> (qt1-s, tc1-2). Anything else is USFM_M_UNKNOWN, including
  * a level above 15 and -s / -e on a marker that is not a character or
  * milestone marker (\p-s). */
-static uint8_t usfm__classify(const char *name, uint32_t length, USFM_ScanToken *t)
+static uint8_t usfm__classify(const char *name, uint32_t length, uint32_t avail,
+                              USFM_ScanToken *t)
 {
-    uint32_t row = usfm__marker_find(name, length);
+    uint32_t row = usfm__marker_find(name, length, avail);
     uint32_t i = 0, base, level = 0;
     uint8_t flags = 0;
     if (row != USFM_ROW_NONE) {
@@ -1449,7 +1752,7 @@ static uint8_t usfm__classify(const char *name, uint32_t length, USFM_ScanToken 
         }
     }
     if (i == length && level <= 15u) {  /* else the level doesn't fit 4 bits */
-        row = usfm__marker_find(name, base);
+        row = usfm__marker_find(name, base, avail);
         /* -s / -e only on char / milestone */
         if (row != USFM_ROW_NONE &&
             (flags == 0 || USFM_MarkerRows[row].role == USFM_ROLE_CHAR ||
@@ -1731,19 +2034,6 @@ static USFM_Span usfm__span(uint32_t offset, uint32_t length)
     return s;
 }
 
-/* Forces inlining of the small scanner helpers the main scan loop and
- * the parser's fast path share: without it the scalar build stops
- * inlining them into usfm__scan_next_with (measured: 2-3% slower on
- * plain text), and of the token constructors (an outlined constructor
- * saves and restores callee-saved registers on every token). */
-#if defined(__GNUC__) || defined(__clang__)
-#  define USFM__INLINE static inline __attribute__((always_inline))
-#elif defined(_MSC_VER)
-#  define USFM__INLINE static __forceinline
-#else
-#  define USFM__INLINE static inline
-#endif
-
 /* A TEXT, ARGUMENT, ATTRIBUTES or OPTBREAK token. Writes every field
  * once; first_loose is USFM_NIL except for TEXT. */
 USFM__INLINE void usfm__tok_run(USFM_ScanToken *t, uint8_t kind, uint32_t start, uint32_t end,
@@ -1763,14 +2053,14 @@ USFM__INLINE void usfm__tok_run(USFM_ScanToken *t, uint8_t kind, uint32_t start,
  * once: usfm__classify writes row and marker. */
 USFM__INLINE void usfm__tok_marker(USFM_ScanToken *t, uint8_t kind, uint32_t start,
                                    uint32_t end, const char *in, uint32_t name_start,
-                                   uint32_t name_length, uint8_t nested)
+                                   uint32_t name_length, uint8_t nested, uint32_t avail)
 {
     USFM_ASSERT(kind == USFM_TOK_MARKER || kind == USFM_TOK_MARKER_END);
     t->tok.span = usfm__span(start, end - start);
     t->tok.kind = kind;
     t->u.name_length = name_length;
     t->tok.level_flags = (uint8_t)((nested ? USFM_TF_NESTED : 0) |
-                                   usfm__classify(in + name_start, name_length, t));
+                                   usfm__classify(in + name_start, name_length, avail, t));
 }
 
 /* Consumes the one whitespace character that ends an opening marker or
@@ -1820,7 +2110,7 @@ static int usfm__scan_marker(USFM_Scanner *s, USFM_ScanToken *t)
     } else {
         i = usfm__skip_one_ws(in, len, i);
     }
-    usfm__tok_marker(t, kind, start, i, in, name_start, name_length, nested);
+    usfm__tok_marker(t, kind, start, i, in, name_start, name_length, nested, len - name_start);
     if (kind == USFM_TOK_MARKER && t->row != USFM_ROW_NONE &&
         !(t->tok.level_flags & (USFM_TF_MILESTONE_START | USFM_TF_MILESTONE_END))) {
         uint8_t props = USFM_MarkerRows[t->row].props;

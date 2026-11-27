@@ -5,6 +5,17 @@
 #include <stdio.h>
 #include <string.h>
 
+/* Decodes generated row r's name (USFM_MarkerKeys plus the row's tail)
+ * into buf, which needs USFM_MARKER_NAME_MAX + 1 bytes. */
+static const char *marker_row_name(size_t r, char *buf)
+{
+    uint32_t i, n = USFM_MarkerRows[r].name_length;
+    for (i = 0; i < n && i < 8u; i++) buf[i] = (char)(uint8_t)(USFM_MarkerKeys[r] >> (8u * i));
+    if (n > 8u) buf[8] = (char)USFM_MarkerRows[r].tail;
+    buf[n] = '\0';
+    return buf;
+}
+
 typedef struct DumpOut {
     char  *buf;
     size_t cap;
@@ -55,19 +66,20 @@ static void dump_marker(DumpOut *o, const char *input, uint32_t input_length,
             dump_putc(o, input[i++]);
         }
     } else {
-        const USFM_MarkerRow *base = NULL, *exact = NULL;
+        size_t base = SIZE_MAX, exact = SIZE_MAX;
         size_t rows = sizeof USFM_MarkerRows / sizeof USFM_MarkerRows[0];
+        char name[USFM_MARKER_NAME_MAX + 1];
         for (size_t r = 0; r < rows; r++) {
             if (USFM_MarkerRows[r].marker != marker) continue;
-            if (USFM_MarkerRows[r].level == 0 && base == NULL) base = &USFM_MarkerRows[r];
-            if (level != 0 && USFM_MarkerRows[r].level == level && exact == NULL) {
-                exact = &USFM_MarkerRows[r];
+            if (USFM_MarkerRows[r].level == 0 && base == SIZE_MAX) base = r;
+            if (level != 0 && USFM_MarkerRows[r].level == level && exact == SIZE_MAX) {
+                exact = r;
             }
         }
-        if (exact != NULL) {
-            dump_puts(o, exact->name);
-        } else if (base != NULL) {
-            dump_puts(o, base->name);
+        if (exact != SIZE_MAX) {
+            dump_puts(o, marker_row_name(exact, name));
+        } else if (base != SIZE_MAX) {
+            dump_puts(o, marker_row_name(base, name));
             if (level != 0) {
                 char number[8];
                 snprintf(number, sizeof number, "%u", (unsigned)level);
