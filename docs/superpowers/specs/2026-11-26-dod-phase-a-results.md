@@ -128,3 +128,124 @@ Noise (base2, a copy of the base binary, against base), cycles: WEB +0.12%, WEB-
 - Callee-saved register pushes in `usfm__scan_next` and
   `usfm__scan_marker` are still about a third of the stores left in those
   functions on WEB.
+
+## A2. Parser tidy-up (dropped)
+
+**Change** (on top of A1; saved as a patch, not committed):
+- `USFM_Parser` reordered so that the per-token and per-node fields share
+  line 0 with the AVX2 / scalar scanner:
+  - `ast`, `scan`, `depth`, the cached top frame, `has_peeked`,
+    `failed`, `check_utf8`, `last_end` and `text_*` come first;
+  - then `fast`, `version*`, `chapter_open` and `peeked`;
+  - then the frame stack, then the closer tables.
+- `top_kind` and `top_node` cached as fields:
+  - set by `usfm__open` and `usfm__close_top` (`usfm__sync_top`);
+  - read by `usfm__top_kind`, `usfm__append` (the parent),
+    `trim_last_text` and three others;
+  - `top_node` is `USFM_NIL` before the BOOK frame, so `append` loses
+    its depth branch.
+- The parse zeroes only the fields before `stack` (about 120 B instead of
+  5064 B). The closer tables after it are zeroed on the first
+  `usfm__closer_ahead` (`closers_ready`). The lookahead unit tests call
+  `usfm__sync_top` after setting `depth` by hand.
+- All checks passed (test, neon, wasm, release, SDE; checksums
+  unchanged).
+
+**AVX2** (against A1; a1b is a copy of the A1 binary):
+
+Block start 55 °C; round starts 55–69 °C; end of block 88 °C.
+
+| Corpus | Cycles a1 | a2 | Δ | Instr. a1 | a2 | Δ | Stores a1 | a2 | Δ |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| WEB | 17.968 | 18.131 | +0.91% | 83.039 | 81.588 | -1.75% | 11.581 | 12.002 | +3.64% |
+| WEB-STRONGS | 139.267 | 139.650 | +0.28% | 774.698 | 757.498 | -2.22% | 105.470 | 109.996 | +4.29% |
+| GRC-BYZ | 28.044 | 28.112 | +0.24% | 159.623 | 156.127 | -2.19% | 21.211 | 22.116 | +4.27% |
+| HBO-WLC | 8.372 | 8.418 | +0.54% | 39.117 | 38.475 | -1.64% | 4.224 | 4.350 | +2.98% |
+| ARB-VD | 12.321 | 12.481 | +1.30% | 56.758 | 55.856 | -1.59% | 6.241 | 6.438 | +3.16% |
+| CMN-CUV | 19.828 | 19.913 | +0.43% | 97.198 | 95.498 | -1.75% | 13.173 | 13.682 | +3.86% |
+| 01DFM | 3.865 | 3.937 | +1.85% | 19.306 | 19.046 | -1.35% | 2.869 | 2.996 | +4.43% |
+| ALB900a | 139.919 | 139.707 | -0.15% | 411.190 | 410.341 | -0.21% | 5.561 | 5.728 | +3.00% |
+
+Noise (a1b, a copy of the a1 binary, against a1), cycles: WEB -0.67%, WEB-STRONGS +0.19%, GRC-BYZ -0.18%, HBO-WLC +0.57%, ARB-VD -0.08%, CMN-CUV +0.14%, 01DFM +0.49%, ALB900a +0.07%.
+
+**Scalar:**
+
+Block start 55 °C; round starts 56–67 °C; end of block 87 °C.
+
+| Corpus | Cycles a1 | a2 | Δ | Instr. a1 | a2 | Δ | Stores a1 | a2 | Δ |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| WEB | 29.462 | 29.095 | -1.25% | 126.669 | 125.161 | -1.19% | 10.605 | 11.028 | +3.99% |
+| WEB-STRONGS | 185.047 | 184.764 | -0.15% | 763.900 | 739.799 | -3.15% | 90.585 | 95.750 | +5.70% |
+| GRC-BYZ | 42.622 | 42.298 | -0.76% | 169.927 | 165.031 | -2.88% | 18.199 | 19.235 | +5.69% |
+| HBO-WLC | 25.069 | 24.812 | -1.03% | 93.037 | 92.373 | -0.71% | 3.857 | 3.984 | +3.29% |
+| ARB-VD | 35.636 | 35.256 | -1.07% | 131.994 | 131.063 | -0.71% | 5.711 | 5.909 | +3.47% |
+| CMN-CUV | 32.822 | 32.583 | -0.73% | 122.840 | 120.830 | -1.64% | 11.866 | 12.396 | +4.47% |
+| 01DFM | 4.801 | 4.787 | -0.30% | 21.875 | 21.602 | -1.25% | 2.702 | 2.831 | +4.77% |
+| ALB900a | 609.941 | 609.011 | -0.15% | 2822.122 | 2821.242 | -0.03% | 5.076 | 5.244 | +3.31% |
+
+Noise (a1b, a copy of the a1 binary, against a1), cycles: WEB -0.15%, WEB-STRONGS +0.14%, GRC-BYZ -0.30%, HBO-WLC +0.15%, ARB-VD -0.10%, CMN-CUV -0.14%, 01DFM +0.25%, ALB900a -0.07%.
+
+**Micro-bench:** 10,000 single-verse inputs. Each is one line
+(`\v N w w \w w\w* w w.`, 33–48 B, 414 KB in all), parsed and freed
+one after another; fastest of 27 passes, 9 rotated rounds. The program
+is a /tmp variant of `tests/bench.c` and is not in the repository: it
+needs no corpus and only exists to measure per-parse fixed costs.
+
+AVX2:
+
+Block start 51 °C; round starts 50–51 °C; end of block 84 °C.
+
+| Corpus | Cycles a1 | a2 | Δ | Instr. a1 | a2 | Δ | Stores a1 | a2 | Δ |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| micro | 7.914 | 7.042 | -11.02% | 33.593 | 33.073 | -1.55% | 5.329 | 5.529 | +3.75% |
+
+Noise (a1b, a copy of the a1 binary, against a1), cycles: micro -0.29%.
+
+Scalar:
+
+Block start 49 °C; round starts 48–59 °C; end of block 83 °C.
+
+| Corpus | Cycles a1 | a2 | Δ | Instr. a1 | a2 | Δ | Stores a1 | a2 | Δ |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| micro | 8.503 | 7.357 | -13.48% | 32.429 | 31.789 | -1.97% | 4.740 | 4.940 | +4.22% |
+
+Noise (a1b, a copy of the a1 binary, against a1), cycles: micro -0.04%.
+
+**Verdict: dropped.**
+- The criterion is met twice over:
+  - instructions fall 1.6–2.2% on every normal corpus;
+  - micro-bench cycles fall 11.0% (AVX2) and 13.5% (scalar).
+- But the AVX2 bench is more than 0.5% slower on WEB (+0.91%), ARB-VD
+  (+1.30%) and 01DFM (+1.85%), with the a1 copy within ±0.7%.
+- Scalar is faster on every corpus.
+
+**What the AVX2 slowdown is:** code placement, not the change.
+- Splitting A2 into its parts (quick blocks, 9 rounds, cycles against
+  A1) gives AVX2 slowdowns of up to 2% for every combination. That
+  includes "reorder + lazy closers, no cache", which runs the same
+  instructions as A1 to within 0.1%.
+- Rebuilt with `-falign-functions=64 -mllvm
+  -align-all-nofallthru-blocks=5`, so that code moves don't shift
+  function and block alignment, the full A2 is faster than A1 on all
+  four corpora tried (WEB −2.39%).
+
+| Variant | WEB | ARB-VD | 01DFM | WEB-STRONGS |
+| --- | ---: | ---: | ---: | ---: |
+| A2 as measured | +0.62% | -0.23% | +1.55% | +0.39% |
+| cache + lazy closers, old field order | +1.94% | -0.04% | +0.44% | +0.02% |
+| A2 caching top_kind only | +1.83% | +0.50% | +0.98% | +0.86% |
+| reorder + lazy closers, no cache | +0.82% | +0.31% | +0.67% | +0.85% |
+| a1 copy (noise) | -0.01% | +0.18% | -0.03% | +0.02% |
+| A2, aligned build, against aligned a1 | -2.39% | -0.37% | -0.89% | -0.19% |
+| no cache, aligned build, against aligned a1 | -0.09% | +1.14% | -0.63% | +0.23% |
+
+**Surprises:**
+- Stores go up 3–6%. Caching the top frame adds two stores per push
+  and per pop. The old 5 KB `memset` was a few wide stores (`rep stos`
+  or 32 B vector stores), so dropping it barely shows in the store count,
+  though it does in the micro-bench cycles.
+- The investigation said the closer tables are never used on the 8
+  corpora. They are only zeroed, so the lazy zeroing is pure gain there.
+
+A2 should be retried after A3 and A4, or with aligned functions, since
+its instruction and fixed-cost savings are real.
