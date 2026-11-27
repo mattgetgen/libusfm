@@ -483,3 +483,79 @@ rounds alternating the order; round starts 48–51 °C):
 - **For phase C:** a stage-1 structural bitmap classifies every
   backslash anyway. A popcount of its backslash mask would give the
   count for free and make A4 worth retrying there.
+
+## Phase A summary
+
+**Kept:** A1 only (`499b68a`).
+
+**Parked on local branches** (not merged, not pushed):
+- A2 on `perf/dod-a2-tidy` (`ab79689`);
+- A3 on `perf/dod-a3-keys` (`a2bef3e`);
+- A4 on `perf/dod-a4-nodes` (`0e92895`).
+
+A3 and A4 were dropped, so the code A2 was measured against is still
+HEAD's, and a retry would measure the same thing.
+
+**Cumulative, `f1625cc` → HEAD** (a fresh block after the fuzz run;
+base2 is a copy of the `f1625cc` binary).
+
+AVX2:
+
+Block start 48 °C; round starts 48–66 °C; end of block 87 °C.
+
+| Corpus | Cycles base | a1 | Δ | Instr. base | a1 | Δ | Stores base | a1 | Δ |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| WEB | 17.948 | 18.010 | +0.35% | 83.919 | 83.039 | -1.05% | 12.075 | 11.581 | -4.09% |
+| WEB-STRONGS | 143.925 | 139.433 | -3.12% | 800.716 | 774.698 | -3.25% | 121.580 | 105.470 | -13.25% |
+| GRC-BYZ | 28.848 | 28.076 | -2.67% | 164.843 | 159.623 | -3.17% | 24.456 | 21.211 | -13.27% |
+| HBO-WLC | 8.346 | 8.407 | +0.73% | 39.317 | 39.117 | -0.51% | 4.350 | 4.224 | -2.90% |
+| ARB-VD | 12.305 | 12.358 | +0.43% | 57.086 | 56.758 | -0.57% | 6.440 | 6.241 | -3.09% |
+| CMN-CUV | 20.072 | 19.792 | -1.39% | 98.794 | 97.198 | -1.62% | 14.168 | 13.173 | -7.02% |
+| 01DFM | 3.880 | 3.866 | -0.37% | 19.561 | 19.306 | -1.30% | 3.015 | 2.869 | -4.84% |
+| ALB900a | 146.186 | 145.770 | -0.28% | 411.445 | 411.190 | -0.06% | 5.722 | 5.561 | -2.81% |
+
+Noise (base2, a copy of the base binary, against base), cycles: WEB +0.26%, WEB-STRONGS +0.11%, GRC-BYZ -0.16%, HBO-WLC -0.78%, ARB-VD -0.15%, CMN-CUV -0.01%, 01DFM +0.52%, ALB900a +0.04%.
+
+Scalar:
+
+Block start 54 °C; round starts 55–68 °C; end of block 84 °C.
+
+| Corpus | Cycles base | a1 | Δ | Instr. base | a1 | Δ | Stores base | a1 | Δ |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| WEB | 29.724 | 29.479 | -0.83% | 128.054 | 126.669 | -1.08% | 11.241 | 10.605 | -5.66% |
+| WEB-STRONGS | 186.697 | 185.200 | -0.80% | 784.242 | 763.900 | -2.59% | 106.804 | 90.585 | -15.19% |
+| GRC-BYZ | 42.653 | 42.382 | -0.64% | 173.987 | 169.927 | -2.33% | 21.463 | 18.199 | -15.21% |
+| HBO-WLC | 25.002 | 25.020 | +0.07% | 93.458 | 93.037 | -0.45% | 4.033 | 3.857 | -4.36% |
+| ARB-VD | 35.603 | 35.559 | -0.12% | 132.637 | 131.994 | -0.48% | 5.985 | 5.711 | -4.58% |
+| CMN-CUV | 33.051 | 32.794 | -0.78% | 124.515 | 122.840 | -1.35% | 12.934 | 11.866 | -8.26% |
+| 01DFM | 4.901 | 4.812 | -1.81% | 22.255 | 21.873 | -1.72% | 2.879 | 2.702 | -6.15% |
+| ALB900a | 610.994 | 611.073 | +0.01% | 2822.669 | 2822.122 | -0.02% | 5.303 | 5.076 | -4.28% |
+
+Noise (base2, a copy of the base binary, against base), cycles: WEB +0.62%, WEB-STRONGS +0.09%, GRC-BYZ -0.23%, HBO-WLC +0.03%, ARB-VD -0.17%, CMN-CUV -0.18%, 01DFM -0.41%, ALB900a +0.00%.
+
+**Fuzz** (after the last kept change):
+- `./build.sh fuzz` (clang, ASan + UBSan, AVX2), copied and run as
+  `setarch -R taskset -c 0-3 … -fork=4 -dict=tests/fuzz/usfm.dict
+  -max_total_time=600` with a scratch corpus seeded from
+  `tests/fuzz/seeds`.
+- 615 s and 616,018 executions: coverage 11,810, features 21,953, a
+  corpus of 1,657 inputs. No OOMs, timeouts or crashes.
+
+**SDE:** `vm.max_map_count` is 1048576, so `./build.sh test-avx512` ran
+under SDE (`-spr`) for every change and passed with the plan's
+checksums.
+
+**For phases B and C:**
+- **What costs:** the parse's cost is register pressure and the stores
+  it causes, more than the data layout. A1's gain came from letting a
+  token stay in registers, not from its byte count. A2 lost to code
+  placement. The next layout change should be measured on an aligned
+  build (`-falign-functions=64`) too, to tell layout luck from real
+  change.
+- **Phase C:** the stage-1 bitmap should export the backslash count, so
+  that A4's right-sized node array costs nothing. A4 was dropped only
+  because counting in the UTF-8 pass costs 1–2% of cycles.
+- **A3:** it was 0.16 points short. Its lookup is now 29 instructions,
+  of which 9 are the hash. The next step would be fusing the
+  name-length scan in `usfm__scan_marker` with the key load (one 8-byte
+  load, a classify-and-tzcnt for the length).
