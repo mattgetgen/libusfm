@@ -291,7 +291,7 @@ static void test_char_lookahead_linear_unknown(void)
     lookahead_setup(&p, &fake, in, para, 2);
     while (usfm__scan_next(&p.scan, &t)) {
         if (t.tok.kind != USFM_TOK_MARKER || t.row != USFM_ROW_NONE) continue;
-        any |= usfm__closer_ahead(&p, USFM_M_UNKNOWN, t.name_offset, t.name_length);
+        any |= usfm__closer_ahead(&p, USFM_M_UNKNOWN, usfm__tok_name_offset(&t), t.u.name_length);
         asked++;
     }
     lookahead_seconds_unknown = (double)(clock() - start) / CLOCKS_PER_SEC;

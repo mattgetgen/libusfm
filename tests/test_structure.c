@@ -124,6 +124,21 @@ static void test_unknown_char_span_in_para(void)
         "    TEXT \" b\"\n");
 }
 
+/* A nested unknown marker (\+zq): its name starts after the "+", both
+ * when its closer is matched by name and for the "z" namespace check. */
+static void test_unknown_nested_char_span(void)
+{
+    CHECK_TREE("\\p \\add a \\+zq b\\+zq* c\\add*",
+        "BOOK\n"
+        "  PARA p\n"
+        "    CHAR add\n"
+        "      TEXT \"a \"\n"
+        "      CHAR +?zq\n"
+        "        TEXT \"b\"\n"
+        "      TEXT \" c\"\n");
+    CHECK_DIAGS("\\p \\add a \\+zq b\\+zq* c\\add*", USFM_VERSION_AUTO, "");
+}
+
 static void test_unknown_milestone_extra_blanks(void)
 {
     CHECK_TREE("\\p a \\zx  |a=\"b\"\\* c",
@@ -145,5 +160,6 @@ static void run_structure_tests(void)
     RUN(test_peripheral);
     RUN(test_figure);
     RUN(test_unknown_milestone_extra_blanks);
+    RUN(test_unknown_nested_char_span);
     RUN(test_unknown_char_span_in_para);
 }

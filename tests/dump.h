@@ -115,7 +115,7 @@ static void dump_tokens(const char *input, int pipe_is_attr, char *out, size_t c
             break;
         case USFM_TOK_MARKER_END:
             dump_puts(&o, "E:");
-            if (t.name_length == 0) dump_putc(&o, '*');
+            if (t.u.name_length == 0) dump_putc(&o, '*');
             else dump_marker(&o, input, length, t.tok.span.offset, t.tok.marker, t.tok.level_flags, 1);
             break;
         case USFM_TOK_ARGUMENT:

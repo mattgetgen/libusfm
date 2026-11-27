@@ -1378,42 +1378,59 @@ static uint32_t usfm__marker_find(const char *name, uint32_t length)
     return index - 1;
 }
 
-/* A token plus what the parser needs about its marker. */
+/* A token plus what the parser needs about its marker. 20 bytes, built
+ * by one constructor per kind (usfm__tok_run, usfm__tok_marker) that
+ * writes each field exactly once. The marker name is not stored: it
+ * starts at usfm__tok_name_offset. */
 typedef struct USFM_ScanToken {
     USFM_Token tok;
-    uint16_t   row;                     /* USFM_MarkerRows index, or
-                                           USFM_ROW_NONE */
-    uint16_t   reserved;
-    uint32_t   name_offset;             /* marker name in the input */
-    uint32_t   name_length;             /* 0 for "\*" and a lone "\" */
-    uint32_t   first_loose;             /* TEXT: offset of the first CR, LF
-                                           or TAB, or USFM_NIL; lets the
-                                           parser keep USFM_TF_HAS_LOOSE_WS
-                                           exact after trimming in O(1) */
+    uint16_t   row;                     /* MARKER, MARKER_END: USFM_MarkerRows
+                                           index, or USFM_ROW_NONE; always
+                                           USFM_ROW_NONE for other kinds */
+    union {
+        uint32_t name_length;           /* MARKER, MARKER_END: 0 for "\*"
+                                           and a lone "\" */
+        uint32_t first_loose;           /* every other kind: TEXT: offset of
+                                           the first CR, LF or TAB, or
+                                           USFM_NIL (always USFM_NIL for
+                                           the others); lets the parser
+                                           keep USFM_TF_HAS_LOOSE_WS exact
+                                           after trimming in O(1) */
+    } u;
 } USFM_ScanToken;
+USFM_STATIC_ASSERT(scan_token_size, sizeof(USFM_ScanToken) == 20);
 
-/* Sets t->row, t->tok.marker and the level / milestone bits of
- * t->tok.level_flags from a marker name. Tries the full name first
- * (k1, s1e), then base letters + level digits + optional -s / -e /
+/* Offset of a MARKER or MARKER_END token's name in the input: after the
+ * backslash and the "+" of a nested marker. Meaningful only when
+ * u.name_length > 0. */
+static uint32_t usfm__tok_name_offset(const USFM_ScanToken *t)
+{
+    return t->tok.span.offset + 1u + ((t->tok.level_flags & USFM_TF_NESTED) ? 1u : 0u);
+}
+
+/* Sets t->row and t->tok.marker (each written once) from a marker name
+ * and returns its level / milestone bits for t->tok.level_flags. Tries
+ * the full name first (k1, s1e), then base letters + level digits + optional -s / -e /
  * -<digits> (qt1-s, tc1-2). Anything else is USFM_M_UNKNOWN, including
  * a level above 15 and -s / -e on a marker that is not a character or
  * milestone marker (\p-s). */
-static void usfm__classify(const char *name, uint32_t length, USFM_ScanToken *t)
+static uint8_t usfm__classify(const char *name, uint32_t length, USFM_ScanToken *t)
 {
     uint32_t row = usfm__marker_find(name, length);
     uint32_t i = 0, base, level = 0;
     uint8_t flags = 0;
-    t->row = USFM_ROW_NONE;
-    t->tok.marker = USFM_M_UNKNOWN;
     if (row != USFM_ROW_NONE) {
         t->row = (uint16_t)row;
         t->tok.marker = USFM_MarkerRows[row].marker;
-        t->tok.level_flags |= USFM_MarkerRows[row].level;
-        return;
+        return USFM_MarkerRows[row].level;
     }
     while (i < length && (USFM_ByteClass[(uint8_t)name[i]] & USFM_BC_ALPHA)) i++;
     base = i;
-    if (base == 0) return;
+    if (base == 0) {
+        t->row = USFM_ROW_NONE;
+        t->tok.marker = USFM_M_UNKNOWN;
+        return 0;
+    }
     while (i < length && (USFM_ByteClass[(uint8_t)name[i]] & USFM_BC_DIGIT)) {
         if (level < 100) level = level * 10u + (uint32_t)(name[i] - '0');
         i++;
@@ -1431,17 +1448,20 @@ static void usfm__classify(const char *name, uint32_t length, USFM_ScanToken *t)
             if (j > i + 1 && j == length) i = length;
         }
     }
-    if (i != length) return;
-    if (level > 15u) return;            /* doesn't fit the 4-bit level */
-    row = usfm__marker_find(name, base);
-    if (row == USFM_ROW_NONE) return;
-    if (flags != 0 && USFM_MarkerRows[row].role != USFM_ROLE_CHAR &&
-        USFM_MarkerRows[row].role != USFM_ROLE_MILESTONE) {
-        return;                         /* -s / -e only on char / milestone */
+    if (i == length && level <= 15u) {  /* else the level doesn't fit 4 bits */
+        row = usfm__marker_find(name, base);
+        /* -s / -e only on char / milestone */
+        if (row != USFM_ROW_NONE &&
+            (flags == 0 || USFM_MarkerRows[row].role == USFM_ROLE_CHAR ||
+             USFM_MarkerRows[row].role == USFM_ROLE_MILESTONE)) {
+            t->row = (uint16_t)row;
+            t->tok.marker = USFM_MarkerRows[row].marker;
+            return (uint8_t)(level | flags);
+        }
     }
-    t->row = (uint16_t)row;
-    t->tok.marker = USFM_MarkerRows[row].marker;
-    t->tok.level_flags |= (uint8_t)(level | flags);
+    t->row = USFM_ROW_NONE;
+    t->tok.marker = USFM_M_UNKNOWN;
+    return 0;
 }
 
 /* ===== SIMD block classifier ===== */
@@ -1711,13 +1731,46 @@ static USFM_Span usfm__span(uint32_t offset, uint32_t length)
     return s;
 }
 
-static void usfm__tok(USFM_ScanToken *t, uint8_t kind, uint32_t start, uint32_t end)
+/* Forces inlining of the small scanner helpers the main scan loop and
+ * the parser's fast path share: without it the scalar build stops
+ * inlining them into usfm__scan_next_with (measured: 2-3% slower on
+ * plain text), and of the token constructors (an outlined constructor
+ * saves and restores callee-saved registers on every token). */
+#if defined(__GNUC__) || defined(__clang__)
+#  define USFM__INLINE static inline __attribute__((always_inline))
+#elif defined(_MSC_VER)
+#  define USFM__INLINE static __forceinline
+#else
+#  define USFM__INLINE static inline
+#endif
+
+/* A TEXT, ARGUMENT, ATTRIBUTES or OPTBREAK token. Writes every field
+ * once; first_loose is USFM_NIL except for TEXT. */
+USFM__INLINE void usfm__tok_run(USFM_ScanToken *t, uint8_t kind, uint32_t start, uint32_t end,
+                                uint8_t level_flags, uint32_t first_loose)
 {
-    memset(t, 0, sizeof *t);
+    USFM_ASSERT(kind != USFM_TOK_MARKER && kind != USFM_TOK_MARKER_END);
+    t->tok.span = usfm__span(start, end - start);
+    t->tok.marker = USFM_M_NONE;
+    t->tok.kind = kind;
+    t->tok.level_flags = level_flags;
+    t->row = USFM_ROW_NONE;
+    t->u.first_loose = first_loose;
+}
+
+/* A MARKER or MARKER_END token named in[name_start, name_start +
+ * name_length) (after "\" and an optional "+"). Writes every field
+ * once: usfm__classify writes row and marker. */
+USFM__INLINE void usfm__tok_marker(USFM_ScanToken *t, uint8_t kind, uint32_t start,
+                                   uint32_t end, const char *in, uint32_t name_start,
+                                   uint32_t name_length, uint8_t nested)
+{
+    USFM_ASSERT(kind == USFM_TOK_MARKER || kind == USFM_TOK_MARKER_END);
     t->tok.span = usfm__span(start, end - start);
     t->tok.kind = kind;
-    t->row = USFM_ROW_NONE;
-    t->first_loose = USFM_NIL;
+    t->u.name_length = name_length;
+    t->tok.level_flags = (uint8_t)((nested ? USFM_TF_NESTED : 0) |
+                                   usfm__classify(in + name_start, name_length, t));
 }
 
 /* Consumes the one whitespace character that ends an opening marker or
@@ -1745,8 +1798,12 @@ static int usfm__scan_marker(USFM_Scanner *s, USFM_ScanToken *t)
     uint32_t i = start + 1, name_start, name_length;
     uint8_t kind = USFM_TOK_MARKER, nested = 0;
     if (i < len && in[i] == '*') {      /* "\*" closes a milestone */
-        usfm__tok(t, USFM_TOK_MARKER_END, start, i + 1);
+        t->tok.span = usfm__span(start, 2);
+        t->tok.marker = USFM_M_NONE;
+        t->tok.kind = USFM_TOK_MARKER_END;
         t->tok.level_flags = USFM_TF_SELF_CLOSED;
+        t->row = USFM_ROW_NONE;
+        t->u.name_length = 0;
         s->position = i + 1;
         return 1;
     }
@@ -1763,11 +1820,7 @@ static int usfm__scan_marker(USFM_Scanner *s, USFM_ScanToken *t)
     } else {
         i = usfm__skip_one_ws(in, len, i);
     }
-    usfm__tok(t, kind, start, i);
-    t->name_offset = name_start;
-    t->name_length = name_length;
-    t->tok.level_flags = nested ? USFM_TF_NESTED : 0;
-    usfm__classify(in + name_start, name_length, t);
+    usfm__tok_marker(t, kind, start, i, in, name_start, name_length, nested);
     if (kind == USFM_TOK_MARKER && t->row != USFM_ROW_NONE &&
         !(t->tok.level_flags & (USFM_TF_MILESTONE_START | USFM_TF_MILESTONE_END))) {
         uint8_t props = USFM_MarkerRows[t->row].props;
@@ -1799,7 +1852,7 @@ static int usfm__scan_argument(USFM_Scanner *s, USFM_ScanToken *t, uint8_t mode)
         while (end > start && (in[end - 1] == ' ' || in[end - 1] == '\t')) end--;
     }
     if (end == start) return 0;
-    usfm__tok(t, USFM_TOK_ARGUMENT, start, end);
+    usfm__tok_run(t, USFM_TOK_ARGUMENT, start, end, 0, USFM_NIL);
     s->position = mode == USFM_ARG_WORD ? usfm__skip_one_ws(in, len, i) : i;
     return 1;
 }
@@ -2106,18 +2159,6 @@ static uint32_t usfm__attr_end_blocks(USFM_Scanner *s, uint32_t i)
 }
 #endif /* USFM__USE_BLOCKS, USFM__WINDOW_SCAN */
 
-/* Forces inlining of the small scanner helpers the main scan loop and
- * the parser's fast path share: without it the scalar build stops
- * inlining them into usfm__scan_next_with (measured: 2-3% slower on
- * plain text). */
-#if defined(__GNUC__) || defined(__clang__)
-#  define USFM__INLINE static inline __attribute__((always_inline))
-#elif defined(_MSC_VER)
-#  define USFM__INLINE static __forceinline
-#else
-#  define USFM__INLINE static inline
-#endif
-
 /* An attributes token at s->position, which holds '|' (attributes are
  * allowed there): the run up to the next backslash that starts neither
  * an escape nor "\=", without trailing blanks. Shared by the scanner and
@@ -2135,7 +2176,7 @@ USFM__INLINE void usfm__scan_attributes(USFM_Scanner *s, USFM_ScanToken *t, int 
     end = i;
     while (end > start + 1 &&      /* bounded by the run */
            (USFM_ByteClass[(uint8_t)in[end - 1]] & (USFM_BC_SPACE | USFM_BC_NEWLINE))) end--;
-    usfm__tok(t, USFM_TOK_ATTRIBUTES, start, end);
+    usfm__tok_run(t, USFM_TOK_ATTRIBUTES, start, end, 0, USFM_NIL);
     s->position = i;
 }
 
@@ -2153,9 +2194,7 @@ USFM__INLINE void usfm__scan_text(USFM_Scanner *s, USFM_ScanToken *t, int use_bl
     i = usfm__text_end_scalar(s, start, &flags, &first_loose);
 #endif
     USFM_ASSERT(i > start);
-    usfm__tok(t, USFM_TOK_TEXT, start, i);
-    t->first_loose = first_loose;
-    t->tok.level_flags = flags;
+    usfm__tok_run(t, USFM_TOK_TEXT, start, i, flags, first_loose);
     s->position = i;
 }
 
@@ -2181,7 +2220,7 @@ static int usfm__scan_next_with(USFM_Scanner *s, USFM_ScanToken *t, int use_bloc
         return 1;
     }
     if (in[start] == '/' && start + 1 < len && in[start + 1] == '/') {
-        usfm__tok(t, USFM_TOK_OPTBREAK, start, start + 2);
+        usfm__tok_run(t, USFM_TOK_OPTBREAK, start, start + 2, 0, USFM_NIL);
         s->position = start + 2;
         return 1;
     }
@@ -2846,22 +2885,25 @@ static void usfm__diag(USFM_Parser *p, uint16_t code, USFM_Span span, USFM_Marke
 #endif
 
 /* Validates a TEXT, ARGUMENT or ATTRIBUTES token just scanned: on
- * invalid bytes, sets USFM_TF_INVALID_UTF8 on the token and reports one
- * diagnostic for the run, spanning its first invalid sequence. Not inlined
- * on purpose: measured, inlining it slowed tag-dense parsing ~5% even with
- * validation off. */
-USFM__NOINLINE static void usfm__check_utf8(USFM_Parser *p, USFM_ScanToken *t)
+ * invalid bytes, returns USFM_TF_INVALID_UTF8 (for the caller to set on
+ * the token) and reports one diagnostic for the run, spanning its first
+ * invalid sequence; otherwise returns 0. Not inlined on purpose:
+ * measured, inlining it slowed tag-dense parsing ~5% even with
+ * validation off. The token is passed by value so that a caller's token
+ * never has its address taken and can stay in registers. */
+USFM__NOINLINE static uint8_t usfm__check_utf8(USFM_Parser *p, uint8_t kind, USFM_Span span)
 {
     uint32_t at, bad;
     USFM_Marker context = USFM_M_NONE;
-    if (t->tok.kind != USFM_TOK_TEXT && t->tok.kind != USFM_TOK_ARGUMENT &&
-        t->tok.kind != USFM_TOK_ATTRIBUTES) return;
-    if (usfm__utf8_valid(p->ast->input + t->tok.span.offset, t->tok.span.length)) return;
-    at = usfm__utf8_check(p->ast->input + t->tok.span.offset, t->tok.span.length, &bad);
-    USFM_ASSERT(at < t->tok.span.length && bad >= 1 && bad <= 3);
-    t->tok.level_flags |= USFM_TF_INVALID_UTF8;
+    if (kind != USFM_TOK_TEXT && kind != USFM_TOK_ARGUMENT && kind != USFM_TOK_ATTRIBUTES) {
+        return 0;
+    }
+    if (usfm__utf8_valid(p->ast->input + span.offset, span.length)) return 0;
+    at = usfm__utf8_check(p->ast->input + span.offset, span.length, &bad);
+    USFM_ASSERT(at < span.length && bad >= 1 && bad <= 3);
     if (p->depth > 0) context = p->ast->nodes[p->stack[p->depth - 1].node].marker;
-    usfm__diag(p, USFM_DIAGNOSTIC_INVALID_UTF8, usfm__span(t->tok.span.offset + at, bad), context);
+    usfm__diag(p, USFM_DIAGNOSTIC_INVALID_UTF8, usfm__span(span.offset + at, bad), context);
+    return USFM_TF_INVALID_UTF8;
 }
 
 static int usfm__next(USFM_Parser *p, USFM_ScanToken *t)
@@ -2876,7 +2918,7 @@ static int usfm__next(USFM_Parser *p, USFM_ScanToken *t)
     p->scan.pipe_is_attr = (uint8_t)(top == USFM_AST_CHAR || top == USFM_AST_MILESTONE ||
                                      top == USFM_AST_FIGURE || top == USFM_AST_PERIPHERAL);
     if (!usfm__scan_next(&p->scan, t)) return 0;
-    if (p->check_utf8) usfm__check_utf8(p, t);
+    if (p->check_utf8) t->tok.level_flags |= usfm__check_utf8(p, t->tok.kind, t->tok.span);
     return 1;
 }
 
@@ -3280,7 +3322,7 @@ static void usfm__on_text(USFM_Parser *p, const USFM_ScanToken *t)
     if (t->tok.kind == USFM_TOK_TEXT && node != USFM_NIL) {
         p->text_node = node;
         p->text_offset = t->tok.span.offset;
-        p->text_first_loose = t->first_loose;
+        p->text_first_loose = t->u.first_loose;
     }
 }
 
@@ -3408,10 +3450,10 @@ static void usfm__node_name(const USFM_Parser *p, uint32_t node, uint32_t *offse
 static int usfm__closer_matches(const USFM_Parser *p, const USFM_ScanToken *closer,
                                 USFM_Marker marker, uint32_t name_offset, uint32_t name_length)
 {
-    if (closer->name_length == 0) return 0;
+    if (closer->u.name_length == 0) return 0;
     if (marker != USFM_M_UNKNOWN) return closer->tok.marker == marker;
-    return closer->tok.marker == USFM_M_UNKNOWN && closer->name_length == name_length &&
-           memcmp(p->ast->input + closer->name_offset, p->ast->input + name_offset,
+    return closer->tok.marker == USFM_M_UNKNOWN && closer->u.name_length == name_length &&
+           memcmp(p->ast->input + usfm__tok_name_offset(closer), p->ast->input + name_offset,
                   name_length) == 0;
 }
 
@@ -3548,9 +3590,11 @@ static void usfm__scan_segment(USFM_Parser *p, USFM_CloserTable *c, int in_note)
             c->stop = t.tok.span.offset;
             return;
         }
-        if (t.tok.kind != USFM_TOK_MARKER_END || t.name_length == 0) continue;
+        if (t.tok.kind != USFM_TOK_MARKER_END || t.u.name_length == 0) continue;
         if (t.tok.marker == USFM_M_UNKNOWN) {
-            usfm__record_name(c, usfm__name_hash(p->ast->input + t.name_offset, t.name_length),
+            usfm__record_name(c,
+                              usfm__name_hash(p->ast->input + usfm__tok_name_offset(&t),
+                                              t.u.name_length),
                               t.tok.span.offset);
             continue;
         }
@@ -3638,7 +3682,10 @@ static void usfm__char_body_fast(USFM_Parser *p, uint32_t open_offset, uint32_t 
     USFM_Scanner *s = &p->scan;
     const char *in = s->input;
     uint32_t len = s->length;
-    USFM_ScanToken t;
+    USFM_ScanToken t;                   /* runs: only inlined code sees its
+                                           address, so it can stay in
+                                           registers */
+    USFM_ScanToken m;                   /* markers */
     int closed = 0;
     for (;;) {
         uint32_t pos = s->position, node;
@@ -3661,15 +3708,15 @@ static void usfm__char_body_fast(USFM_Parser *p, uint32_t open_offset, uint32_t 
                 USFM_ASSERT(s->position > pos);
                 continue;
             }
-            usfm__scan_marker(s, &t);
-            if (t.tok.kind == USFM_TOK_MARKER_END && t.name_length != 0 &&
-                usfm__frame_matches(p, &p->stack[p->depth - 1], &t)) {
+            usfm__scan_marker(s, &m);
+            if (m.tok.kind == USFM_TOK_MARKER_END && m.u.name_length != 0 &&
+                usfm__frame_matches(p, &p->stack[p->depth - 1], &m)) {
                 closed = 1;
-                if (!usfm__fast_close(p, usfm__tok_end(&t))) return;
+                if (!usfm__fast_close(p, usfm__tok_end(&m))) return;
                 USFM_ASSERT(s->position > pos);
                 continue;
             }
-            usfm__push_back(p, &t);
+            usfm__push_back(p, &m);
             return;
         }
         /* The top frame is PARA, CELL, NOTE or CHAR here; this is the value
@@ -3677,7 +3724,7 @@ static void usfm__char_body_fast(USFM_Parser *p, uint32_t open_offset, uint32_t 
         s->pipe_is_attr = (uint8_t)(top == USFM_AST_CHAR);
         if (in[pos] == '|' && s->pipe_is_attr) {
             usfm__scan_attributes(s, &t, USFM__USE_BLOCKS);
-            if (p->check_utf8) usfm__check_utf8(p, &t);
+            if (p->check_utf8) t.tok.level_flags |= usfm__check_utf8(p, t.tok.kind, t.tok.span);
             usfm__append(p, USFM_AST_ATTRIBUTES, t.tok.span, USFM_M_NONE,
                          (uint8_t)(t.tok.level_flags & USFM_TF_INVALID_UTF8));
             USFM_ASSERT(s->position > pos);
@@ -3685,7 +3732,7 @@ static void usfm__char_body_fast(USFM_Parser *p, uint32_t open_offset, uint32_t 
         }
         if (in[pos] == '/' && pos + 1 < len && in[pos + 1] == '/') return;
         usfm__scan_text(s, &t, USFM__USE_BLOCKS);
-        if (p->check_utf8) usfm__check_utf8(p, &t);
+        if (p->check_utf8) t.tok.level_flags |= usfm__check_utf8(p, t.tok.kind, t.tok.span);
         /* usfm__on_text for a PARA, CELL, NOTE or CHAR top frame: no blank
          * skip, and no implied paragraph. */
         node = usfm__append(p, USFM_AST_TEXT, t.tok.span, USFM_M_NONE,
@@ -3694,7 +3741,7 @@ static void usfm__char_body_fast(USFM_Parser *p, uint32_t open_offset, uint32_t 
         if (node != USFM_NIL) {
             p->text_node = node;
             p->text_offset = t.tok.span.offset;
-            p->text_first_loose = t.first_loose;
+            p->text_first_loose = t.u.first_loose;
         }
         USFM_ASSERT(s->position > pos);
     }
@@ -3722,7 +3769,7 @@ static void usfm__on_char(USFM_Parser *p, const USFM_ScanToken *t)
         !p->has_peeked) {
         /* The opening marker's bytes: "\\", an optional "+", the name. */
         usfm__char_body_fast(p, t->tok.span.offset,
-                             t->name_offset + t->name_length - t->tok.span.offset);
+                             usfm__tok_name_offset(t) + t->u.name_length - t->tok.span.offset);
     }
 }
 
@@ -3765,7 +3812,7 @@ static void usfm__on_note_part(USFM_Parser *p, const USFM_ScanToken *t)
 static void usfm__on_close(USFM_Parser *p, const USFM_ScanToken *t)
 {
     uint32_t d, end = usfm__tok_end(t);
-    if (t->name_length == 0) {          /* "\*" ends a milestone */
+    if (t->u.name_length == 0) {          /* "\*" ends a milestone */
         if (usfm__top_kind(p) == USFM_AST_MILESTONE) {
             p->ast->nodes[p->stack[p->depth - 1].node].level_flags |= USFM_TF_SELF_CLOSED;
             if (end > p->last_end) p->last_end = end;
@@ -3880,7 +3927,7 @@ static void usfm__on_figure(USFM_Parser *p, const USFM_ScanToken *t)
 static void usfm__on_unknown(USFM_Parser *p, const USFM_ScanToken *t)
 {
     const char *in = p->ast->input;
-    if (t->name_length == 0 || in[t->name_offset] != 'z') {
+    if (t->u.name_length == 0 || in[usfm__tok_name_offset(t)] != 'z') {
         usfm__diag(p, USFM_DIAGNOSTIC_UNKNOWN_MARKER, t->tok.span, USFM_M_UNKNOWN);
     }
     if (usfm__unknown_starts_para(p, t)) {
@@ -3893,8 +3940,8 @@ static void usfm__on_unknown(USFM_Parser *p, const USFM_ScanToken *t)
         usfm__on_milestone(p, t);
         return;
     }
-    if (t->name_length > 0 &&
-        usfm__closer_ahead(p, USFM_M_UNKNOWN, t->name_offset, t->name_length)) {
+    if (t->u.name_length > 0 &&
+        usfm__closer_ahead(p, USFM_M_UNKNOWN, usfm__tok_name_offset(t), t->u.name_length)) {
         usfm__on_char(p, t);
         return;
     }
@@ -3944,7 +3991,7 @@ static void usfm__parse(USFM_Parser *p)
     while (!p->failed && usfm__next(p, &t)) {
         if (usfm__top_kind(p) == USFM_AST_MILESTONE) {
             int keep = t.tok.kind == USFM_TOK_ATTRIBUTES ||
-                       (t.tok.kind == USFM_TOK_MARKER_END && t.name_length == 0) ||
+                       (t.tok.kind == USFM_TOK_MARKER_END && t.u.name_length == 0) ||
                        (t.tok.kind == USFM_TOK_TEXT && usfm__is_blank(p->ast->input, t.tok.span));
             if (!keep) usfm__close_top(p);
         }
