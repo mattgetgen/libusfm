@@ -339,3 +339,147 @@ Noise (a1b, a copy of the a1 binary, against a1), cycles: WEB +0.37%, WEB-STRONG
   more. Most of the gain came from hashing the key itself.
 - The 2% WEB target assumed an 8–11% lookup share. At the measured 5.7%,
   a 35% cut can give at most about 2%.
+
+## A4. Right-size the node array (dropped, parked)
+
+**Change** (on top of A1; parked on the local branch `perf/dod-a4-nodes`,
+commit `0e92895`):
+- **The count.** Every whole-input UTF-8 pass also counts backslashes,
+  exactly, even on invalid input:
+  - AVX-512, AVX2, SSSE3, NEON and wasm keep per-lane byte counters
+    (`sub(lanes, cmpeq(in, '\\'))`), summed every 255 chunks;
+  - the scalar build uses a SWAR compare on its four 8-byte words, with
+    one popcount per 32 bytes.
+- **The estimate.** The pass now runs before the node allocation. The
+  array reserves `3 × backslashes + 16` nodes (capped as before). With
+  UTF-8 checking off or the test reference hook, it falls back to
+  `input/6 + 16`.
+- **The shrink.** `usfm__shrink_nodes` calls `alc->resize` down to the
+  node count when less than half the array is used. A failed resize
+  keeps the larger block.
+- **Tests:** the corpus test (every build), the fuzz target and a new
+  unit test check the count against a byte loop. The unit test covers
+  more than 255 chunks, an all-backslash input and an invalid input.
+
+**Calibration** (nodes per backslash, whole corpus / lowest book /
+highest book):
+
+| Corpus | Total | Lowest | Highest |
+| --- | ---: | ---: | ---: |
+| WEB | 2.12 | 1.35 | 2.76 |
+| WEB-STRONGS | 1.98 | 1.35 | 2.76 |
+| GRC-BYZ | 1.99 | 1.71 | 2.07 |
+| HBO-WLC | 2.88 | 2.74 | 2.92 |
+| ARB-VD | 2.67 | 2.32 | 2.77 |
+| CMN-CUV | 1.81 | 1.60 | 2.39 |
+| 01DFM | 1.66 | 1.23 | 2.27 |
+| ALB900a | 3.00 | 3.00 | 3.07 |
+
+So k = 3. The +16 covers ALB900a's books above 3.0.
+
+**Reservation** (initial reserved / used nodes, and after the shrink):
+
+| Corpus | A1 reserved/used | A1 worst book | A4 reserved/used | A4 worst book | A4 after shrink, worst book | Grows A1 → A4 | Shrinks |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| WEB | 5.02 | 11.71 | 1.42 | 2.26 | 1.91 | 0 → 0 | 1 |
+| WEB-STRONGS | 1.16 | 11.71 | 1.51 | 2.26 | 1.82 | 0 → 0 | 1 |
+| GRC-BYZ | 1.39 | 21.93 | 1.51 | 1.97 | 1.97 | 0 → 0 | 0 |
+| HBO-WLC | 12.80 | 17.43 | 1.05 | 1.30 | 1.30 | 0 → 0 | 0 |
+| ARB-VD | 12.34 | 16.88 | 1.13 | 1.52 | 1.52 | 0 → 0 | 0 |
+| CMN-CUV | 2.70 | 4.69 | 1.66 | 1.88 | 1.88 | 0 → 0 | 0 |
+| 01DFM | 1.79 | 11.56 | 1.82 | 2.48 | 1.99 | 41 → 0 | 12 |
+| ALB900a | 343.46 | 465.53 | 1.01 | 1.33 | 1.33 | 0 → 0 | 0 |
+
+**AVX2 bench** (against A1):
+
+Block start 55 °C; round starts 55–67 °C; end of block 84 °C.
+
+| Corpus | Cycles a1 | a4 | Δ | Instr. a1 | a4 | Δ | Stores a1 | a4 | Δ |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| WEB | 17.993 | 18.634 | +3.56% | 83.039 | 84.202 | +1.40% | 11.581 | 11.545 | -0.31% |
+| WEB-STRONGS | 139.421 | 140.532 | +0.80% | 774.698 | 778.972 | +0.55% | 105.470 | 105.430 | -0.04% |
+| GRC-BYZ | 27.963 | 28.199 | +0.84% | 159.623 | 160.513 | +0.56% | 21.211 | 21.202 | -0.04% |
+| HBO-WLC | 8.350 | 8.470 | +1.44% | 39.117 | 40.128 | +2.58% | 4.224 | 4.202 | -0.52% |
+| ARB-VD | 12.351 | 12.553 | +1.64% | 56.758 | 58.195 | +2.53% | 6.241 | 6.212 | -0.46% |
+| CMN-CUV | 19.812 | 20.095 | +1.43% | 97.198 | 97.878 | +0.70% | 13.173 | 13.139 | -0.26% |
+| 01DFM | 3.856 | 3.907 | +1.32% | 19.306 | 19.346 | +0.21% | 2.869 | 2.852 | -0.59% |
+| ALB900a | 143.341 | 151.785 | +5.89% | 411.190 | 469.924 | +14.28% | 5.561 | 5.526 | -0.63% |
+
+Noise (a1b, a copy of the a1 binary, against a1), cycles: WEB +0.04%, WEB-STRONGS +0.02%, GRC-BYZ -0.10%, HBO-WLC +0.28%, ARB-VD -0.06%, CMN-CUV +0.01%, 01DFM -0.23%, ALB900a +0.10%.
+
+**Scalar bench:**
+
+Block start 55 °C; round starts 55–66 °C; end of block 83 °C.
+
+| Corpus | Cycles a1 | a4 | Δ | Instr. a1 | a4 | Δ | Stores a1 | a4 | Δ |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| WEB | 29.447 | 30.369 | +3.13% | 126.669 | 131.638 | +3.92% | 10.605 | 10.609 | +0.04% |
+| WEB-STRONGS | 185.238 | 186.517 | +0.69% | 763.900 | 781.353 | +2.28% | 90.585 | 90.584 | -0.00% |
+| GRC-BYZ | 42.529 | 42.259 | -0.63% | 169.927 | 174.082 | +2.45% | 18.199 | 18.199 | +0.00% |
+| HBO-WLC | 25.027 | 25.005 | -0.09% | 93.037 | 97.776 | +5.09% | 3.857 | 3.860 | +0.08% |
+| ARB-VD | 35.566 | 35.611 | +0.13% | 131.994 | 138.643 | +5.04% | 5.711 | 5.714 | +0.05% |
+| CMN-CUV | 32.816 | 32.877 | +0.19% | 122.840 | 126.181 | +2.72% | 11.866 | 11.864 | -0.02% |
+| 01DFM | 4.798 | 4.831 | +0.69% | 21.875 | 22.240 | +1.67% | 2.702 | 2.700 | -0.07% |
+| ALB900a | 610.206 | 646.641 | +5.97% | 2822.122 | 3056.034 | +8.29% | 5.076 | 5.074 | -0.04% |
+
+Noise (a1b, a copy of the a1 binary, against a1), cycles: WEB -0.06%, WEB-STRONGS -0.12%, GRC-BYZ +0.02%, HBO-WLC +0.04%, ARB-VD -0.02%, CMN-CUV +0.07%, 01DFM +0.00%, ALB900a -0.08%.
+
+**Variants** (AVX2, quick block of 7 rounds, against A1). The shrink
+costs nothing; the count is the cost. Even at three vector operations
+per 32 B chunk (compare, `psadbw`, add), WEB stays about 2% slower: the
+ASCII fast path of the pass was about 1 cycle per chunk, and the count
+roughly doubles it.
+
+| Variant | WEB cycles | WEB instr. | HBO-WLC cycles | HBO-WLC instr. | WEB-STRONGS cycles | WEB-STRONGS instr. | ALB900a cycles | ALB900a instr. |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| A4 as measured | +2.25% | +1.40% | +1.08% | +2.58% | +0.82% | +0.55% | +5.63% | +14.28% |
+| A4 without the shrink | +1.83% | +1.63% | +1.67% | +2.88% | +0.54% | +0.58% | +5.55% | +14.32% |
+| A4, AVX2 count via psadbw per chunk | +2.18% | +0.85% | +2.46% | +1.58% | +0.64% | +0.34% | +1.94% | +6.12% |
+
+**Cold one-shot** (a fresh `usfm -b 1` process per book, CLI release
+build, wall-clock ns of the one parse summed per corpus, median of 9
+rounds alternating the order; round starts 48–51 °C):
+
+| Corpus | A1 ms | A4 ms | Δ |
+| --- | ---: | ---: | ---: |
+| WEB | 14.684 | 13.563 | −7.64% |
+| WEB-STRONGS | 66.213 | 67.942 | +2.61% |
+| GRC-BYZ | 20.521 | 20.498 | −0.11% |
+| HBO-WLC | 6.225 | 5.945 | −4.50% |
+| ARB-VD | 9.690 | 8.886 | −8.30% |
+| CMN-CUV | 15.799 | 15.500 | −1.89% |
+| 01DFM | 3.614 | 3.311 | −8.38% |
+| ALB900a | 36.917 | 38.870 | +5.29% |
+
+**Verdict: dropped.**
+- Met:
+  - reserved/used after the parse is at most 1.99 on every corpus, and
+    at most 1.82 overall per corpus;
+  - there are no grows on WEB-STRONGS, and 01DFM drops from 41 grows
+    to 0.
+- Missed:
+  - bench cycles are not within noise: AVX2 +0.8% to +3.6% on the normal
+    corpora and +5.9% on ALB900a; scalar WEB +3.1%, ALB900a +6.0%;
+  - cold one-shot parses are slower on WEB-STRONGS (+2.6%) and ALB900a
+    (+5.3%).
+
+**Mutation checks** (on the parked change; all caught):
+- A shrink that loses the last node: ASan heap overflow.
+- An estimate of 0: `test_parse_alloc` fails, because the zero-size
+  allocation is treated as out of memory.
+- AVX2 lane counters flushed every 256 chunks instead of 255: the
+  all-backslash test fails (2 checks).
+
+**Surprises:**
+- The count is not free. In the ASCII fast path of the AVX2 pass, a
+  compare plus accumulate per 32 B is measurable (≈ 1.5–2% of WEB cycles).
+- Over-reserving costs little natively. Untouched pages of a large
+  `malloc` are never faulted in, so the old `input/6` estimate wasted
+  address space, not resident memory. The cold one-shot differences come
+  from `mremap`/split costs and from 01DFM's grows, not from page faults
+  on unused capacity. The real cost of over-reserving is on wasm32,
+  where linear memory is committed and never shrinks. That was not
+  measured here.
+- **For phase C:** a stage-1 structural bitmap classifies every
+  backslash anyway. A popcount of its backslash mask would give the
+  count for free and make A4 worth retrying there.
