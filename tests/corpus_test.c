@@ -256,6 +256,12 @@ int main(int argc, char **argv)
 #if USFM__USE_BLOCKS
         block_diffs += classifier_mismatches(data, length);
 #endif
+#if USFM__UTF8_SIMD
+        if (usfm__utf8_valid_simd(data, length) != usfm__utf8_valid(data, length)) {
+            fprintf(stderr, "%s: SIMD and scalar UTF-8 validators disagree\n", names[i]);
+            failures++;
+        }
+#endif
         scan_diffs += (unsigned long long)(scan_compare(data, length, 0u, scan_diffs == 0) +
                                            scan_compare(data, length, 1u, scan_diffs == 0) +
                                            scan_compare(data, length, 7u + (uint32_t)i, scan_diffs == 0));
@@ -329,6 +335,7 @@ int main(int argc, char **argv)
            mismatches.loose_ws, mismatches.nbsp, mismatches.escape);
     if (mismatches.loose_ws + mismatches.nbsp + mismatches.escape != 0) failures++;
     printf("SIMD path: %s\n", USFM__SIMD_PATH);
+    printf("UTF-8 validator: %s\n", USFM__UTF8_SIMD_PATH);
     printf("Scanner differences: %llu\n", scan_diffs);
     printf("Classifier differences: %llu\n", block_diffs);
     printf("AST checksum: %016llx\n", (unsigned long long)checksum);

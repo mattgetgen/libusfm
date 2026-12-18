@@ -91,7 +91,9 @@ extern "C" {
  *   validation off. Input starting with a UTF-16 or UTF-32 byte-order
  *   mark returns NULL with USFM_ERR_UNSUPPORTED_ENCODING, even with
  *   validation off. UTF-16 or UTF-32 without a byte-order mark is not
- *   detected.
+ *   detected. SIMD builds (see SIMD) validate the whole input in one
+ *   pass and re-check runs only if it is invalid; the results are the
+ *   same on every build.
  *
  * Failure semantics
  *   NULL                          -> failed, nothing to free; err.code
@@ -156,7 +158,18 @@ extern "C" {
  * else uses byte loops. There is no runtime CPU detection, so build with
  * the flags for the machines you target (e.g. -march=native). Define
  * USFM_SIMD_NONE to force the byte loops. Every path produces identical
- * results, and none reads past the end of the input. */
+ * results, and none reads past the end of the input.
+ *
+ * UTF-8 validation uses a Keiser-Lemire validator on the same targets:
+ * AVX-512BW (64 bytes per step), AVX2 (32), SSSE3 (16), NEON and wasm
+ * simd128 (16). USFM_Ast_ParseOpts validates the whole input once; only if
+ * it is invalid are the runs checked one by one, so diagnostics and
+ * flags are identical everywhere. SSE2 without SSSE3 and scalar builds
+ * (USFM_SIMD_NONE, targets with no SIMD) validate per run. A plain
+ * x86-64 build gets SSE2 for the scanner but no SIMD UTF-8 validation;
+ * enable SSSE3 (-mssse3, -march=x86-64-v2, -march=native) for it. MSVC
+ * has no SSSE3-only switch: MSVC x64 builds validate per run unless built
+ * with /arch:AVX2 (AVX2 validator) or /arch:AVX512 (AVX-512BW validator). */
 
 #define USFM_NIL 0xFFFFFFFFu            /* "no node" index */
 
@@ -2230,6 +2243,371 @@ static uint32_t usfm__utf8_check(const char *s, uint32_t n, uint32_t *bad)
     return n;
 }
 
+/* ---- SIMD UTF-8 validation ---- */
+
+/* Keiser-Lemire error classes ("Validating UTF-8 in less than one
+ * instruction per byte", 2021). TOO_LARGE_1000 and OVERLONG_4 share a
+ * bit by design. */
+#define USFM__U8_TOO_SHORT      (1 << 0)
+#define USFM__U8_TOO_LONG       (1 << 1)
+#define USFM__U8_OVERLONG_3     (1 << 2)
+#define USFM__U8_TOO_LARGE      (1 << 3)
+#define USFM__U8_SURROGATE      (1 << 4)
+#define USFM__U8_OVERLONG_2     (1 << 5)
+#define USFM__U8_TOO_LARGE_1000 (1 << 6)
+#define USFM__U8_OVERLONG_4     (1 << 6)
+#define USFM__U8_TWO_CONTS      (1 << 7)
+/* Table entries are bytes; this keeps -Woverflow quiet for bit 7. */
+#define USFM__U8_C(x) ((char)(x))
+#define USFM__U8_CARRY (USFM__U8_TOO_SHORT | USFM__U8_TOO_LONG | USFM__U8_TWO_CONTS)
+
+/* The three 16-entry lookup tables, shared by every SIMD path. */
+#define USFM__U8_B1H \
+    USFM__U8_C(USFM__U8_TOO_LONG), \
+    USFM__U8_C(USFM__U8_TOO_LONG), \
+    USFM__U8_C(USFM__U8_TOO_LONG), \
+    USFM__U8_C(USFM__U8_TOO_LONG), \
+    USFM__U8_C(USFM__U8_TOO_LONG), \
+    USFM__U8_C(USFM__U8_TOO_LONG), \
+    USFM__U8_C(USFM__U8_TOO_LONG), \
+    USFM__U8_C(USFM__U8_TOO_LONG), \
+    USFM__U8_C(USFM__U8_TWO_CONTS), \
+    USFM__U8_C(USFM__U8_TWO_CONTS), \
+    USFM__U8_C(USFM__U8_TWO_CONTS), \
+    USFM__U8_C(USFM__U8_TWO_CONTS), \
+    USFM__U8_C(USFM__U8_TOO_SHORT | USFM__U8_OVERLONG_2), \
+    USFM__U8_C(USFM__U8_TOO_SHORT), \
+    USFM__U8_C(USFM__U8_TOO_SHORT | USFM__U8_OVERLONG_3 | USFM__U8_SURROGATE), \
+    USFM__U8_C(USFM__U8_TOO_SHORT | USFM__U8_TOO_LARGE | USFM__U8_TOO_LARGE_1000 | USFM__U8_OVERLONG_4)
+#define USFM__U8_B1L \
+    USFM__U8_C(USFM__U8_CARRY | USFM__U8_OVERLONG_3 | USFM__U8_OVERLONG_2 | USFM__U8_OVERLONG_4), \
+    USFM__U8_C(USFM__U8_CARRY | USFM__U8_OVERLONG_2), \
+    USFM__U8_C(USFM__U8_CARRY), \
+    USFM__U8_C(USFM__U8_CARRY), \
+    USFM__U8_C(USFM__U8_CARRY | USFM__U8_TOO_LARGE), \
+    USFM__U8_C(USFM__U8_CARRY | USFM__U8_TOO_LARGE | USFM__U8_TOO_LARGE_1000), \
+    USFM__U8_C(USFM__U8_CARRY | USFM__U8_TOO_LARGE | USFM__U8_TOO_LARGE_1000), \
+    USFM__U8_C(USFM__U8_CARRY | USFM__U8_TOO_LARGE | USFM__U8_TOO_LARGE_1000), \
+    USFM__U8_C(USFM__U8_CARRY | USFM__U8_TOO_LARGE | USFM__U8_TOO_LARGE_1000), \
+    USFM__U8_C(USFM__U8_CARRY | USFM__U8_TOO_LARGE | USFM__U8_TOO_LARGE_1000), \
+    USFM__U8_C(USFM__U8_CARRY | USFM__U8_TOO_LARGE | USFM__U8_TOO_LARGE_1000), \
+    USFM__U8_C(USFM__U8_CARRY | USFM__U8_TOO_LARGE | USFM__U8_TOO_LARGE_1000), \
+    USFM__U8_C(USFM__U8_CARRY | USFM__U8_TOO_LARGE | USFM__U8_TOO_LARGE_1000), \
+    USFM__U8_C(USFM__U8_CARRY | USFM__U8_TOO_LARGE | USFM__U8_TOO_LARGE_1000 | USFM__U8_SURROGATE), \
+    USFM__U8_C(USFM__U8_CARRY | USFM__U8_TOO_LARGE | USFM__U8_TOO_LARGE_1000), \
+    USFM__U8_C(USFM__U8_CARRY | USFM__U8_TOO_LARGE | USFM__U8_TOO_LARGE_1000)
+#define USFM__U8_B2H \
+    USFM__U8_C(USFM__U8_TOO_SHORT), \
+    USFM__U8_C(USFM__U8_TOO_SHORT), \
+    USFM__U8_C(USFM__U8_TOO_SHORT), \
+    USFM__U8_C(USFM__U8_TOO_SHORT), \
+    USFM__U8_C(USFM__U8_TOO_SHORT), \
+    USFM__U8_C(USFM__U8_TOO_SHORT), \
+    USFM__U8_C(USFM__U8_TOO_SHORT), \
+    USFM__U8_C(USFM__U8_TOO_SHORT), \
+    USFM__U8_C(USFM__U8_TOO_LONG | USFM__U8_OVERLONG_2 | USFM__U8_TWO_CONTS | USFM__U8_OVERLONG_3 | USFM__U8_TOO_LARGE_1000 | USFM__U8_OVERLONG_4), \
+    USFM__U8_C(USFM__U8_TOO_LONG | USFM__U8_OVERLONG_2 | USFM__U8_TWO_CONTS | USFM__U8_OVERLONG_3 | USFM__U8_TOO_LARGE), \
+    USFM__U8_C(USFM__U8_TOO_LONG | USFM__U8_OVERLONG_2 | USFM__U8_TWO_CONTS | USFM__U8_SURROGATE | USFM__U8_TOO_LARGE), \
+    USFM__U8_C(USFM__U8_TOO_LONG | USFM__U8_OVERLONG_2 | USFM__U8_TWO_CONTS | USFM__U8_SURROGATE | USFM__U8_TOO_LARGE), \
+    USFM__U8_C(USFM__U8_TOO_SHORT), \
+    USFM__U8_C(USFM__U8_TOO_SHORT), \
+    USFM__U8_C(USFM__U8_TOO_SHORT), \
+    USFM__U8_C(USFM__U8_TOO_SHORT)
+/* The last 3 bytes of the "incomplete" threshold: a lead byte there needs more bytes. */
+#define USFM__U8_INCOMPLETE_LAST3 (char)(0xF0 - 1), (char)(0xE0 - 1), (char)(0xC0 - 1)
+/* Saturating-subtract threshold byte for positions that can never be incomplete. */
+#define USFM__U8_FF USFM__U8_C(0xFF)
+#define USFM__U8_FF13 USFM__U8_FF, USFM__U8_FF, USFM__U8_FF, USFM__U8_FF, USFM__U8_FF, \
+    USFM__U8_FF, USFM__U8_FF, USFM__U8_FF, USFM__U8_FF, USFM__U8_FF, USFM__U8_FF, USFM__U8_FF, USFM__U8_FF
+#define USFM__U8_FF16 USFM__U8_FF13, USFM__U8_FF, USFM__U8_FF, USFM__U8_FF
+
+/* Whole-input validation is SIMD-only: on scalar builds a separate DFA
+ * pass is slower than checking runs while parsing (see the spec). */
+#if !defined(USFM_SIMD_NONE) && defined(__AVX512BW__)
+#  include <immintrin.h>
+#  define USFM__UTF8_SIMD 1
+#  define USFM__UTF8_SIMD_PATH "avx512bw"
+/* Keiser-Lemire UTF-8 validation, 64 bytes per step (AVX-512BW). Returns
+ * 1 if s[0, n) is valid UTF-8. The bytes before s are taken to be ASCII;
+ * a zero-padded last chunk and the final pending check catch a sequence
+ * cut short by the end. Chunks with no high bit skip the lookups. */
+static int usfm__utf8_valid_simd(const char *s, uint32_t n)
+{
+    const __m512i b1h = _mm512_broadcast_i32x4(_mm_setr_epi8(USFM__U8_B1H));
+    const __m512i b1l = _mm512_broadcast_i32x4(_mm_setr_epi8(USFM__U8_B1L));
+    const __m512i b2h = _mm512_broadcast_i32x4(_mm_setr_epi8(USFM__U8_B2H));
+    /* A lead byte in the last 3 positions still needs continuation bytes. */
+    static const char incomplete_bytes[64] = {
+        USFM__U8_FF16, USFM__U8_FF16, USFM__U8_FF16, USFM__U8_FF13,
+        USFM__U8_INCOMPLETE_LAST3};
+    const __m512i incomplete_max = _mm512_loadu_si512((const void *)incomplete_bytes);
+    const __m512i nib = _mm512_set1_epi8(0x0F);
+    __m512i prev = _mm512_setzero_si512(), err = _mm512_setzero_si512(), pending = _mm512_setzero_si512();
+    uint32_t i = 0;
+    for (;;) {                          /* bounded: i grows by 64, then the tail ends it */
+        __m512i in;
+        if (n - i >= 64u) {
+            in = _mm512_loadu_si512((const void *)(s + i));
+            i += 64u;
+        } else if (i < n) {
+            char tail[64];
+            memset(tail, 0, sizeof tail);
+            memcpy(tail, s + i, n - i);
+            in = _mm512_loadu_si512((const void *)tail);
+            i = n;
+        } else {
+            break;
+        }
+        if (_mm512_movepi8_mask(in) == 0) {
+            err = _mm512_or_si512(err, pending);   /* a sequence ended at an ASCII byte */
+        } else {
+            /* Lane k of t is the 16 bytes just before lane k of in. */
+            __m512i t = _mm512_alignr_epi64(in, prev, 6);
+            __m512i p1 = _mm512_alignr_epi8(in, t, 15);
+            __m512i p2 = _mm512_alignr_epi8(in, t, 14);
+            __m512i p3 = _mm512_alignr_epi8(in, t, 13);
+            __m512i sc = _mm512_and_si512(
+                _mm512_and_si512(_mm512_shuffle_epi8(b1h, _mm512_and_si512(_mm512_srli_epi16(p1, 4), nib)),
+                                 _mm512_shuffle_epi8(b1l, _mm512_and_si512(p1, nib))),
+                _mm512_shuffle_epi8(b2h, _mm512_and_si512(_mm512_srli_epi16(in, 4), nib)));
+            __m512i m23 = _mm512_or_si512(_mm512_subs_epu8(p2, _mm512_set1_epi8((char)(0xE0 - 0x80))),
+                                          _mm512_subs_epu8(p3, _mm512_set1_epi8((char)(0xF0 - 0x80))));
+            err = _mm512_or_si512(err, _mm512_xor_si512(_mm512_and_si512(m23, _mm512_set1_epi8((char)0x80)), sc));
+            pending = _mm512_subs_epu8(in, incomplete_max);
+        }
+        prev = in;
+    }
+    err = _mm512_or_si512(err, pending);   /* the input ended inside a sequence */
+    return _mm512_test_epi8_mask(err, err) == 0;
+}
+#elif !defined(USFM_SIMD_NONE) && defined(__AVX2__) && !defined(__AVX512BW__)
+#  include <immintrin.h>
+#  define USFM__UTF8_SIMD 1
+#  define USFM__UTF8_SIMD_PATH "avx2"
+/* Keiser-Lemire UTF-8 validation, 32 bytes per step (AVX2). Returns 1
+ * if s[0, n) is valid UTF-8. The bytes before s are taken to be ASCII;
+ * a zero-padded last chunk and the final pending check catch a sequence
+ * cut short by the end. Chunks with no high bit skip the lookups. */
+static int usfm__utf8_valid_simd(const char *s, uint32_t n)
+{
+    const __m128i b1h_ = _mm_setr_epi8(USFM__U8_B1H);
+    const __m128i b1l_ = _mm_setr_epi8(USFM__U8_B1L);
+    const __m128i b2h_ = _mm_setr_epi8(USFM__U8_B2H);
+    const __m256i b1h = _mm256_broadcastsi128_si256(b1h_);
+    const __m256i b1l = _mm256_broadcastsi128_si256(b1l_);
+    const __m256i b2h = _mm256_broadcastsi128_si256(b2h_);
+    /* A lead byte in the last 3 positions still needs continuation bytes. */
+    const __m256i incomplete_max = _mm256_setr_epi8(
+        USFM__U8_FF16, USFM__U8_FF13,
+        USFM__U8_INCOMPLETE_LAST3);
+    const __m256i nib = _mm256_set1_epi8(0x0F);
+    __m256i prev = _mm256_setzero_si256(), err = _mm256_setzero_si256(), pending = _mm256_setzero_si256();
+    uint32_t i = 0;
+    for (;;) {                          /* bounded: i grows by 32, then the tail ends it */
+        __m256i in;
+        if (n - i >= 32u) {
+            in = _mm256_loadu_si256((const __m256i *)(const void *)(s + i));
+            i += 32u;
+        } else if (i < n) {
+            char tail[32];
+            memset(tail, 0, sizeof tail);
+            memcpy(tail, s + i, n - i);
+            in = _mm256_loadu_si256((const __m256i *)(const void *)tail);
+            i = n;
+        } else {
+            break;
+        }
+        if (_mm256_movemask_epi8(in) == 0) {
+            err = _mm256_or_si256(err, pending);   /* a sequence ended at an ASCII byte */
+        } else {
+            __m256i t = _mm256_permute2x128_si256(prev, in, 0x21);   /* prev.hi : in.lo */
+            __m256i p1 = _mm256_alignr_epi8(in, t, 15);
+            __m256i p2 = _mm256_alignr_epi8(in, t, 14);
+            __m256i p3 = _mm256_alignr_epi8(in, t, 13);
+            __m256i sc = _mm256_and_si256(
+                _mm256_and_si256(_mm256_shuffle_epi8(b1h, _mm256_and_si256(_mm256_srli_epi16(p1, 4), nib)),
+                                 _mm256_shuffle_epi8(b1l, _mm256_and_si256(p1, nib))),
+                _mm256_shuffle_epi8(b2h, _mm256_and_si256(_mm256_srli_epi16(in, 4), nib)));
+            __m256i m23 = _mm256_or_si256(_mm256_subs_epu8(p2, _mm256_set1_epi8((char)(0xE0 - 0x80))),
+                                          _mm256_subs_epu8(p3, _mm256_set1_epi8((char)(0xF0 - 0x80))));
+            err = _mm256_or_si256(err, _mm256_xor_si256(_mm256_and_si256(m23, _mm256_set1_epi8((char)0x80)), sc));
+            pending = _mm256_subs_epu8(in, incomplete_max);
+        }
+        prev = in;
+    }
+    err = _mm256_or_si256(err, pending);   /* the input ended inside a sequence */
+    return _mm256_testz_si256(err, err);
+}
+#elif !defined(USFM_SIMD_NONE) && defined(__SSSE3__) && !defined(__AVX512BW__)
+#  include <tmmintrin.h>
+#  define USFM__UTF8_SIMD 1
+#  define USFM__UTF8_SIMD_PATH "ssse3"
+/* Keiser-Lemire UTF-8 validation, 16 bytes per step (SSSE3). Returns 1
+ * if s[0, n) is valid UTF-8. The bytes before s are taken to be ASCII;
+ * a zero-padded last chunk and the final pending check catch a sequence
+ * cut short by the end. Chunks with no high bit skip the lookups. */
+static int usfm__utf8_valid_simd(const char *s, uint32_t n)
+{
+    const __m128i b1h = _mm_setr_epi8(USFM__U8_B1H);
+    const __m128i b1l = _mm_setr_epi8(USFM__U8_B1L);
+    const __m128i b2h = _mm_setr_epi8(USFM__U8_B2H);
+    /* A lead byte in the last 3 positions still needs continuation bytes. */
+    const __m128i incomplete_max = _mm_setr_epi8(USFM__U8_FF13,
+                                                 USFM__U8_INCOMPLETE_LAST3);
+    const __m128i nib = _mm_set1_epi8(0x0F);
+    __m128i prev = _mm_setzero_si128(), err = _mm_setzero_si128(), pending = _mm_setzero_si128();
+    uint32_t i = 0;
+    for (;;) {                          /* bounded: i grows by 16, then the tail ends it */
+        __m128i in;
+        if (n - i >= 16u) {
+            in = _mm_loadu_si128((const __m128i *)(const void *)(s + i));
+            i += 16u;
+        } else if (i < n) {
+            char tail[16];
+            memset(tail, 0, sizeof tail);
+            memcpy(tail, s + i, n - i);
+            in = _mm_loadu_si128((const __m128i *)(const void *)tail);
+            i = n;
+        } else {
+            break;
+        }
+        if (_mm_movemask_epi8(in) == 0) {
+            err = _mm_or_si128(err, pending);   /* a sequence ended at an ASCII byte */
+        } else {
+            __m128i p1 = _mm_alignr_epi8(in, prev, 15);
+            __m128i p2 = _mm_alignr_epi8(in, prev, 14);
+            __m128i p3 = _mm_alignr_epi8(in, prev, 13);
+            __m128i sc = _mm_and_si128(
+                _mm_and_si128(_mm_shuffle_epi8(b1h, _mm_and_si128(_mm_srli_epi16(p1, 4), nib)),
+                              _mm_shuffle_epi8(b1l, _mm_and_si128(p1, nib))),
+                _mm_shuffle_epi8(b2h, _mm_and_si128(_mm_srli_epi16(in, 4), nib)));
+            __m128i m23 = _mm_or_si128(_mm_subs_epu8(p2, _mm_set1_epi8((char)(0xE0 - 0x80))),
+                                       _mm_subs_epu8(p3, _mm_set1_epi8((char)(0xF0 - 0x80))));
+            err = _mm_or_si128(err, _mm_xor_si128(_mm_and_si128(m23, _mm_set1_epi8((char)0x80)), sc));
+            pending = _mm_subs_epu8(in, incomplete_max);
+        }
+        prev = in;
+    }
+    err = _mm_or_si128(err, pending);   /* the input ended inside a sequence */
+    return _mm_movemask_epi8(_mm_cmpeq_epi8(err, _mm_setzero_si128())) == 0xFFFF;
+}
+#elif !defined(USFM_SIMD_NONE) && defined(__aarch64__) && defined(__ARM_NEON)
+#  define USFM__UTF8_SIMD 1
+#  define USFM__UTF8_SIMD_PATH "neon"
+/* Keiser-Lemire UTF-8 validation, 16 bytes per step (NEON). Returns 1
+ * if s[0, n) is valid UTF-8. The bytes before s are taken to be ASCII;
+ * a zero-padded last chunk and the final pending check catch a sequence
+ * cut short by the end. Chunks with no high bit skip the lookups. */
+static int usfm__utf8_valid_simd(const char *s, uint32_t n)
+{
+    static const char b1h_t[16] = {USFM__U8_B1H};
+    static const char b1l_t[16] = {USFM__U8_B1L};
+    static const char b2h_t[16] = {USFM__U8_B2H};
+    /* A lead byte in the last 3 positions still needs continuation bytes. */
+    static const char inc_t[16] = {USFM__U8_FF13,
+                                   USFM__U8_INCOMPLETE_LAST3};
+    const uint8x16_t b1h = vld1q_u8((const uint8_t *)b1h_t);
+    const uint8x16_t b1l = vld1q_u8((const uint8_t *)b1l_t);
+    const uint8x16_t b2h = vld1q_u8((const uint8_t *)b2h_t);
+    const uint8x16_t incomplete_max = vld1q_u8((const uint8_t *)inc_t);
+    const uint8x16_t nib = vdupq_n_u8(0x0F);
+    uint8x16_t prev = vdupq_n_u8(0), err = vdupq_n_u8(0), pending = vdupq_n_u8(0);
+    uint32_t i = 0;
+    for (;;) {                          /* bounded: i grows by 16, then the tail ends it */
+        uint8x16_t in;
+        if (n - i >= 16u) {
+            in = vld1q_u8((const uint8_t *)(const void *)(s + i));
+            i += 16u;
+        } else if (i < n) {
+            uint8_t tail[16];
+            memset(tail, 0, sizeof tail);
+            memcpy(tail, s + i, n - i);
+            in = vld1q_u8(tail);
+            i = n;
+        } else {
+            break;
+        }
+        if (vmaxvq_u8(in) < 0x80) {
+            err = vorrq_u8(err, pending);   /* a sequence ended at an ASCII byte */
+        } else {
+            uint8x16_t p1 = vextq_u8(prev, in, 15);
+            uint8x16_t p2 = vextq_u8(prev, in, 14);
+            uint8x16_t p3 = vextq_u8(prev, in, 13);
+            uint8x16_t sc = vandq_u8(
+                vandq_u8(vqtbl1q_u8(b1h, vshrq_n_u8(p1, 4)),
+                         vqtbl1q_u8(b1l, vandq_u8(p1, nib))),
+                vqtbl1q_u8(b2h, vshrq_n_u8(in, 4)));
+            uint8x16_t m23 = vorrq_u8(vqsubq_u8(p2, vdupq_n_u8(0xE0 - 0x80)),
+                                      vqsubq_u8(p3, vdupq_n_u8(0xF0 - 0x80)));
+            err = vorrq_u8(err, veorq_u8(vandq_u8(m23, vdupq_n_u8(0x80)), sc));
+            pending = vqsubq_u8(in, incomplete_max);
+        }
+        prev = in;
+    }
+    err = vorrq_u8(err, pending);   /* the input ended inside a sequence */
+    return vmaxvq_u8(err) == 0;
+}
+#elif !defined(USFM_SIMD_NONE) && defined(__wasm_simd128__)
+#  define USFM__UTF8_SIMD 1
+#  define USFM__UTF8_SIMD_PATH "wasm-simd128"
+/* Keiser-Lemire UTF-8 validation, 16 bytes per step (wasm simd128). Returns 1
+ * if s[0, n) is valid UTF-8. The bytes before s are taken to be ASCII;
+ * a zero-padded last chunk and the final pending check catch a sequence
+ * cut short by the end. Chunks with no high bit skip the lookups. */
+static int usfm__utf8_valid_simd(const char *s, uint32_t n)
+{
+    static const char b1h_t[16] = {USFM__U8_B1H};
+    static const char b1l_t[16] = {USFM__U8_B1L};
+    static const char b2h_t[16] = {USFM__U8_B2H};
+    /* A lead byte in the last 3 positions still needs continuation bytes. */
+    static const char inc_t[16] = {USFM__U8_FF13,
+                                   USFM__U8_INCOMPLETE_LAST3};
+    const v128_t b1h = wasm_v128_load(b1h_t);
+    const v128_t b1l = wasm_v128_load(b1l_t);
+    const v128_t b2h = wasm_v128_load(b2h_t);
+    const v128_t incomplete_max = wasm_v128_load(inc_t);
+    const v128_t nib = wasm_u8x16_splat(0x0F);
+    v128_t prev = wasm_i8x16_splat(0), err = wasm_i8x16_splat(0), pending = wasm_i8x16_splat(0);
+    uint32_t i = 0;
+    for (;;) {                          /* bounded: i grows by 16, then the tail ends it */
+        v128_t in;
+        if (n - i >= 16u) {
+            in = wasm_v128_load(s + i);
+            i += 16u;
+        } else if (i < n) {
+            char tail[16];
+            memset(tail, 0, sizeof tail);
+            memcpy(tail, s + i, n - i);
+            in = wasm_v128_load(tail);
+            i = n;
+        } else {
+            break;
+        }
+        if (wasm_i8x16_bitmask(in) == 0) {
+            err = wasm_v128_or(err, pending);   /* a sequence ended at an ASCII byte */
+        } else {
+            v128_t p1 = wasm_i8x16_shuffle(prev, in, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30);
+            v128_t p2 = wasm_i8x16_shuffle(prev, in, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29);
+            v128_t p3 = wasm_i8x16_shuffle(prev, in, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28);
+            v128_t sc = wasm_v128_and(
+                wasm_v128_and(wasm_i8x16_swizzle(b1h, wasm_u8x16_shr(p1, 4)),
+                              wasm_i8x16_swizzle(b1l, wasm_v128_and(p1, nib))),
+                wasm_i8x16_swizzle(b2h, wasm_u8x16_shr(in, 4)));
+            v128_t m23 = wasm_v128_or(wasm_u8x16_sub_sat(p2, wasm_u8x16_splat(0xE0 - 0x80)),
+                                      wasm_u8x16_sub_sat(p3, wasm_u8x16_splat(0xF0 - 0x80)));
+            err = wasm_v128_or(err, wasm_v128_xor(wasm_v128_and(m23, wasm_u8x16_splat(0x80)), sc));
+            pending = wasm_u8x16_sub_sat(in, incomplete_max);
+        }
+        prev = in;
+    }
+    err = wasm_v128_or(err, pending);   /* the input ended inside a sequence */
+    return !wasm_v128_any_true(err);
+}
+#else
+#  define USFM__UTF8_SIMD 0
+#  define USFM__UTF8_SIMD_PATH "none"
+#endif
+
 static void usfm__diag(USFM_Parser *p, uint16_t code, USFM_Span span, USFM_Marker marker);
 
 /* Keeps a rarely-needed slow path out of the hot token loop. */
@@ -3339,6 +3717,13 @@ USFM_API USFM_Ast *USFM_Ast_ParseOpts(const char *input, uint32_t input_length,
     p.ast = ast;
     p.version_auto = version == USFM_VERSION_AUTO;
     p.check_utf8 = (flags & USFM_PARSE_NO_UTF8_CHECK) == 0;
+#if USFM__UTF8_SIMD
+    /* Valid as a whole means every run is valid: bytes outside runs are
+     * ASCII (or the UTF-8 BOM) and no sequence contains an ASCII byte. So
+     * one SIMD pass replaces the per-run checks; on invalid input every
+     * run is still checked, and diagnostics match the scalar build. */
+    if (p.check_utf8 && usfm__utf8_valid_simd(text, input_length)) p.check_utf8 = 0;
+#endif
     p.version = p.version_auto ? (uint8_t)USFM_VERSION_3_1 : version;
     p.text_node = USFM_NIL;
     usfm__scan_init(&p.scan, text, input_length);

@@ -100,7 +100,7 @@ case "$MODE" in
         g++ -std=c++11 -Wall -Wextra -fsyntax-only tests/cpp_check.cpp
         rm -f build/checksums.txt
         # Every native SIMD path: unit tests and every corpus.
-        PATHS=("scalar:-DUSFM_SIMD_NONE" "sse2:")
+        PATHS=("scalar:-DUSFM_SIMD_NONE" "sse2:" "ssse3:-mssse3")
         if grep -q ' avx2' /proc/cpuinfo; then PATHS+=("avx2:-mavx2"); else echo "avx2: skipped (CPU lacks AVX2)"; fi
         for entry in "${PATHS[@]}"; do
             name="${entry%%:*}"
@@ -127,6 +127,8 @@ case "$MODE" in
         fi
         gcc "${COMMON_FLAGS[@]}" "${DEBUG_FLAGS[@]}" -DUSFM_FUZZ_REPLAY tests/fuzz_ast.c -o build/fuzz_replay
         ./build/fuzz_replay tests/fuzz/seeds/*
+        gcc "${COMMON_FLAGS[@]}" "${DEBUG_FLAGS[@]}" -mssse3 -DUSFM_FUZZ_REPLAY tests/fuzz_ast.c -o build/fuzz_replay_ssse3
+        ./build/fuzz_replay_ssse3 tests/fuzz/seeds/*
         # Paths this machine can't run: make sure they at least compile.
         gcc "${COMMON_FLAGS[@]}" -O1 -mavx512bw -c tests/run_tests.c -o /dev/null && echo "avx512bw: compiles"
         if command -v aarch64-linux-gnu-gcc > /dev/null; then
@@ -165,7 +167,7 @@ case "$MODE" in
             cat build/run_tests_neon.log >&2
             exit 1
         fi
-        grep 'SIMD path' build/run_tests_neon.log
+        grep -E 'SIMD path|UTF-8 validator' build/run_tests_neon.log
         echo "neon: $(tail -n 1 build/run_tests_neon.log)"
         rm -f build/checksums.txt
         for corpus in "${CORPORA[@]}"; do
@@ -190,7 +192,7 @@ case "$MODE" in
             cat build/run_tests_wasm.log >&2
             exit 1
         fi
-        grep 'SIMD path' build/run_tests_wasm.log
+        grep -E 'SIMD path|UTF-8 validator' build/run_tests_wasm.log
         echo "wasm: $(tail -n 1 build/run_tests_wasm.log)"
         rm -f build/checksums.txt
         for corpus in "${CORPORA[@]}"; do
@@ -214,7 +216,7 @@ case "$MODE" in
             cat build/run_tests_avx512.log >&2
             exit 1
         fi
-        grep 'SIMD path' build/run_tests_avx512.log
+        grep -E 'SIMD path|UTF-8 validator' build/run_tests_avx512.log
         echo "avx512bw: $(tail -n 1 build/run_tests_avx512.log)"
         rm -f build/checksums.txt
         for corpus in "${CORPORA[@]}"; do
