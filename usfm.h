@@ -86,6 +86,34 @@ extern "C" {
  *   non-NULL, err.code == OK      -> complete
  *   non-NULL, err.code == NOMEM   -> tree complete, some diagnostics
  *                                    were dropped
+ *
+ * Ownership and lifetimes (for C callers and FFI bindings alike)
+ *   - The input is BORROWED: by default the AST points into the caller's
+ *     buffer, which must stay valid and unchanged until USFM_Ast_Free.
+ *     With USFM_PARSE_COPY_INPUT the AST owns a copy and the caller's
+ *     buffer may be freed as soon as USFM_Ast_ParseOpts returns.
+ *   - The AST owns everything it hands out. Every pointer returned by a
+ *     USFM_Ast_* getter (nodes, chapters, verses, diagnostics, input,
+ *     book code) is valid until USFM_Ast_Free and must not be freed by
+ *     the caller. Iterators hold the AST pointer and must not be used
+ *     after USFM_Ast_Free either.
+ *   - Array getters may return NULL when their count is 0; always read
+ *     the count before indexing.
+ *   - Strings from USFM_Err.msg and USFM_DiagnosticCode_GetMessage are
+ *     static and never freed.
+ *
+ * NULL rules
+ *   - A NULL ast is accepted by every USFM_Ast_* getter, by FindChapter
+ *     and FindVerse, and by every iterator Init: they report "nothing"
+ *     (count 0, NULL, USFM_NIL, "" or an iterator that yields nothing).
+ *     USFM_Ast_Free(NULL) is a no-op.
+ *   - The `count` out-parameters of the getters, the `out` parameter of
+ *     FindChapter / FindVerse, `err` and `config` may be NULL.
+ *   - Iterator pointers (`it`) and the output pointer of every *_Next
+ *     must be non-NULL. The entry passed to VerseIter_Init /
+ *     ChapterVerseIter_Init may be NULL (nothing is yielded).
+ *   - USFM_Node_GetLevel / GetFlags / HasFlags take a non-NULL node.
+ *   - `input` may be NULL only when input_length is 0.
  * ------------------------------------------------------------------- */
 
 /* ---------------------------------------------------------------------
@@ -97,8 +125,15 @@ extern "C" {
 #ifndef USFM_INPUT_MAX
 #define USFM_INPUT_MAX 0x7FFFFFFFu      /* 2 GiB - 1 */
 #endif
-/* Define USFM_ASSERT before including to replace assert().
- * Define USFM_NO_LIBC to drop the default malloc-based allocator. */
+/* Define USFM_ASSERT before including to replace assert(); otherwise
+ * <assert.h> is included and assert() is used.
+ *
+ * Define USFM_NO_LIBC to drop the default allocator: malloc, realloc and
+ * free are no longer referenced, and a NULL allocator fails with
+ * USFM_ERR_NO_ALLOCATOR. It does NOT remove every libc dependency: the
+ * implementation still calls memcpy, memcmp and memset (<string.h>),
+ * and assert() unless USFM_ASSERT is defined. A freestanding build must
+ * provide those three functions and define USFM_ASSERT. */
 
 #define USFM_NIL 0xFFFFFFFFu            /* "no node" index */
 
@@ -126,7 +161,9 @@ typedef struct USFM_Span {
 
 typedef enum USFM_Status {
     USFM_OK = 0,
-    USFM_ERR_CAPACITY,                  /* caller's output buffer too small */
+    USFM_ERR_CAPACITY,                  /* reserved: caller's output buffer
+                                           too small (no v0.1 function
+                                           returns it) */
     USFM_ERR_DEPTH,                     /* reserved */
     USFM_ERR_INPUT_TOO_LARGE,
     USFM_ERR_INVALID_ARG,
@@ -314,7 +351,10 @@ typedef struct USFM_Alc {
 
 /* Releases a block the library allocated and handed out. Pass the
  * logical size; the library applies its rounding. NULL ptr: no-op.
- * alc NULL = the default allocator. */
+ * alc NULL = the default allocator.
+ * No v0.1 function hands out such a block (the AST is released with
+ * USFM_Ast_Free), so callers have no use for this yet; it is kept for
+ * later APIs that return caller-owned buffers. */
 USFM_API void USFM_Alc_Free(const USFM_Alc *alc, void *ptr, size_t size);
 
 /* ---------------------------------------------------------------------
@@ -426,8 +466,12 @@ typedef struct USFM_VerseEntry {
 } USFM_VerseEntry;
 
 /* One per \c in document order. A chapter's verses are
- * verses[first_verse .. first_verse + verse_count). Verses before the
- * first \c belong to no chapter. */
+ * verses[first_verse .. first_verse + verse_count). Verses with no open
+ * chapter (before the first \c, or after \id or \periph until the next
+ * \c) belong to no chapter: their ref.chapter is 0.
+ * Chapter number 0 means the \c had a missing or invalid number
+ * (diagnosed as INVALID_NUMBER); such entries are kept and
+ * USFM_Ast_FindChapter(ast, 0, ...) finds the first of them. */
 typedef struct USFM_ChapterEntry {
     uint16_t number;                    /* \c 3 -> 3; 0 if invalid */
     uint16_t reserved;
@@ -461,8 +505,10 @@ USFM_API const char *USFM_Ast_GetBookCode(const USFM_Ast *ast);
 USFM_API uint8_t     USFM_Ast_GetVersion(const USFM_Ast *ast);
 
 /* Return the node index, or USFM_NIL when absent (*out untouched). A
- * repeated chapter number finds the first occurrence. FindVerse finds
- * the entry whose range contains `verse` (\v 3-5 contains 4). */
+ * repeated chapter number finds the first occurrence; chapter 0 finds
+ * a \c with a missing or invalid number. FindVerse finds the entry
+ * whose range contains `verse` (\v 3-5 contains 4); chapterless verses
+ * are not reachable through it. */
 USFM_API uint32_t USFM_Ast_FindChapter(const USFM_Ast *ast, uint16_t chapter,
                                        USFM_ChapterEntry *out);
 USFM_API uint32_t USFM_Ast_FindVerse(const USFM_Ast *ast, uint16_t chapter,
@@ -542,6 +588,49 @@ USFM_STATIC_ASSERT(node_size,       sizeof(USFM_Node) == 20);
 USFM_STATIC_ASSERT(diagnostic_size, sizeof(USFM_Diagnostic) == 12);
 USFM_STATIC_ASSERT(chapter_size,    sizeof(USFM_ChapterEntry) == 20);
 USFM_STATIC_ASSERT(verse_size,      sizeof(USFM_VerseEntry) == 16);
+USFM_STATIC_ASSERT(verse_ref_size,  sizeof(USFM_VerseRef) == 8);
+USFM_STATIC_ASSERT(verse_item_size, sizeof(USFM_VerseItem) == 24);
+USFM_STATIC_ASSERT(node_offsets,    offsetof(USFM_Node, span) == 8 &&
+                                    offsetof(USFM_Node, marker) == 16 &&
+                                    offsetof(USFM_Node, kind) == 18);
+USFM_STATIC_ASSERT(chapter_offsets, offsetof(USFM_ChapterEntry, node) == 4 &&
+                                    offsetof(USFM_ChapterEntry, first_verse) == 12);
+USFM_STATIC_ASSERT(verse_offsets,   offsetof(USFM_VerseEntry, node) == 8 &&
+                                    offsetof(USFM_VerseEntry, end_node) == 12);
+USFM_STATIC_ASSERT(verse_ref_offsets, offsetof(USFM_VerseRef, verse_last) == 4 &&
+                                      offsetof(USFM_VerseRef, segment_last) == 7);
+USFM_STATIC_ASSERT(verse_item_offsets, offsetof(USFM_VerseItem, node) == 4 &&
+                                       offsetof(USFM_VerseItem, style) == 12 &&
+                                       offsetof(USFM_VerseItem, text) == 16);
+/* Structs holding pointers: the same rules on 32-bit (wasm32) and 64-bit
+ * targets, written in terms of the pointer size P. Function pointers are
+ * assumed to be the size of void *. */
+#define USFM__P sizeof(void *)
+USFM_STATIC_ASSERT(err_layout,      sizeof(USFM_Err) == USFM__P + 8 &&
+                                    offsetof(USFM_Err, code) == USFM__P &&
+                                    offsetof(USFM_Err, pos) == USFM__P + 4);
+USFM_STATIC_ASSERT(config_layout,   sizeof(USFM_Config) == 2 * USFM__P &&
+                                    offsetof(USFM_Config, reserved) == 1 &&
+                                    offsetof(USFM_Config, custom) == USFM__P);
+USFM_STATIC_ASSERT(alc_layout,      sizeof(USFM_Alc) == 4 * USFM__P &&
+                                    offsetof(USFM_Alc, resize) == USFM__P &&
+                                    offsetof(USFM_Alc, dealloc) == 2 * USFM__P &&
+                                    offsetof(USFM_Alc, ctx) == 3 * USFM__P);
+/* ast, then three u32s, padded to a multiple of P. */
+USFM_STATIC_ASSERT(verse_iter_layout,
+                   sizeof(USFM_VerseIter) == (USFM__P + 12 + USFM__P - 1) / USFM__P * USFM__P &&
+                   offsetof(USFM_VerseIter, position) == USFM__P &&
+                   offsetof(USFM_VerseIter, end) == USFM__P + 4 &&
+                   offsetof(USFM_VerseIter, flags) == USFM__P + 8);
+USFM_STATIC_ASSERT(chapter_iter_layout,
+                   sizeof(USFM_ChapterIter) == USFM__P + 8 &&
+                   offsetof(USFM_ChapterIter, position) == USFM__P &&
+                   offsetof(USFM_ChapterIter, end) == USFM__P + 4);
+USFM_STATIC_ASSERT(chapter_verse_iter_layout,
+                   sizeof(USFM_ChapterVerseIter) == USFM__P + 8 &&
+                   offsetof(USFM_ChapterVerseIter, position) == USFM__P &&
+                   offsetof(USFM_ChapterVerseIter, end) == USFM__P + 4);
+#undef USFM__P
 
 #ifdef __cplusplus
 }
@@ -1501,6 +1590,9 @@ typedef struct USFM_Parser {
     uint8_t          failed;            /* a tree array could not grow */
     uint8_t          version;           /* resolved; \usfm may change it */
     uint8_t          version_auto;      /* config said AUTO */
+    uint8_t          chapter_open;      /* a \c is open: set by \c, cleared
+                                           by \id and \periph */
+    uint8_t          reserved[3];
     uint32_t         depth;
     uint32_t         last_end;          /* end of the last token placed */
     USFM_CloserTable closers[2];        /* [in_note]: see usfm__closer_ahead */
@@ -1525,6 +1617,27 @@ static int usfm__is_blank(const char *in, USFM_Span s)
         if (c != ' ' && c != '\t' && c != '\r' && c != '\n') return 0;
     }
     return 1;
+}
+
+/* The text flags of a span, as the scanner computes them for a TEXT
+ * token. Used off the hot path: after trimming, and for text made from
+ * other tokens. Bounded by the span length. */
+static uint8_t usfm__text_flags(const char *in, USFM_Span s)
+{
+    uint32_t i = s.offset, end = s.offset + s.length;
+    uint8_t flags = 0;
+    while (i < end) {
+        char c = in[i];
+        if (c == '\\' && usfm__is_escape(in, end, i)) {
+            flags |= USFM_TF_HAS_ESCAPE;
+            i += 2;
+            continue;
+        }
+        if (c == '~') flags |= USFM_TF_HAS_NBSP;
+        else if (c == '\r' || c == '\n' || c == '\t') flags |= USFM_TF_HAS_LOOSE_WS;
+        i++;
+    }
+    return flags;
 }
 
 static int usfm__next(USFM_Parser *p, USFM_ScanToken *t)
@@ -1627,7 +1740,8 @@ static uint32_t usfm__open_tok(USFM_Parser *p, uint8_t kind, const USFM_ScanToke
 {
     uint32_t node = usfm__open(p, kind, t->tok.span, t->tok.marker, level_flags, frame_flags);
     if (node == USFM_NIL && !p->failed) {
-        usfm__append(p, USFM_AST_TEXT, t->tok.span, USFM_M_NONE, 0);
+        usfm__append(p, USFM_AST_TEXT, t->tok.span, USFM_M_NONE,
+                     usfm__text_flags(p->ast->input, t->tok.span));
     }
     return node;
 }
@@ -1689,7 +1803,9 @@ static uint32_t usfm__find_kind(const USFM_Parser *p, uint8_t kind)
 
 /* Trims trailing whitespace from the last TEXT node if it belongs to the
  * open top container, removing the node if nothing is left. Called
- * before paragraph-level markers, \v and the end of input. */
+ * before paragraph-level markers, \v and the end of input. The scanner
+ * set HAS_LOOSE_WS from the untrimmed text, so it is recomputed from
+ * what is left (only whitespace is trimmed: the other flags stay). */
 static void usfm__trim_last_text(USFM_Parser *p)
 {
     USFM_Ast *ast = p->ast;
@@ -1702,7 +1818,11 @@ static void usfm__trim_last_text(USFM_Parser *p)
         if (c != ' ' && c != '\t' && c != '\r' && c != '\n') break;
         n->span.length--;
     }
-    if (n->span.length == 0) ast->node_count--;
+    if (n->span.length == 0) {
+        ast->node_count--;
+    } else if (n->level_flags & USFM_TF_HAS_LOOSE_WS) {
+        n->level_flags = usfm__text_flags(ast->input, n->span);
+    }
 }
 
 /* Inline content with no paragraph open gets an implied \p. */
@@ -1824,14 +1944,17 @@ static void usfm__add_chapter(USFM_Parser *p, uint32_t node, uint32_t number)
     e->end_node = USFM_NIL;
     e->first_verse = ast->verse_count;
     if (number > ast->max_chapter) ast->max_chapter = number;
+    p->chapter_open = 1;
 }
 
 /* \id and \periph start a new top-level division: the open verse and
- * chapter end there, so their content never runs into it. */
+ * chapter end there, so their content never runs into it. Verses after
+ * it belong to no chapter until the next \c. */
 static void usfm__end_division(USFM_Parser *p, uint32_t node)
 {
     USFM_Ast *ast = p->ast;
     usfm__end_open_verse(p, node);
+    p->chapter_open = 0;
     if (ast->chapter_count > 0 && ast->chapters[ast->chapter_count - 1].end_node == USFM_NIL) {
         ast->chapters[ast->chapter_count - 1].end_node = node;
     }
@@ -1868,7 +1991,7 @@ static void usfm__add_verse(USFM_Parser *p, uint32_t node, const USFM_VerseRef *
     /* A reversed range (\v 7-4, diagnosed) breaks the binary search's
      * assumption that verse_last never decreases. */
     if (ref->verse_first > ref->verse_last) ast->verses_sorted = 0;
-    if (ast->chapter_count > 0) {
+    if (p->chapter_open) {
         USFM_ChapterEntry *chapter = &ast->chapters[ast->chapter_count - 1];
         if (chapter->verse_count > 0 &&
             !usfm__verse_follows(&ast->verses[ast->verse_count - 2].ref, ref)) {
@@ -1908,8 +2031,12 @@ static void usfm__on_text(USFM_Parser *p, const USFM_ScanToken *t)
         return;                         /* layout whitespace between blocks */
     }
     usfm__ensure_inline(p, t->tok.span.offset);
+    /* An unclaimed ARGUMENT or stray ATTRIBUTES token has no text flags
+     * from the scanner; compute them (rare). */
     usfm__append(p, USFM_AST_TEXT, t->tok.span, USFM_M_NONE,
-                 (uint8_t)(t->tok.level_flags & USFM_TEXT_FLAGS_COOK));
+                 t->tok.kind == USFM_TOK_TEXT
+                     ? (uint8_t)(t->tok.level_flags & USFM_TEXT_FLAGS_COOK)
+                     : usfm__text_flags(p->ast->input, t->tok.span));
 }
 
 static void usfm__on_optbreak(USFM_Parser *p, const USFM_ScanToken *t)
@@ -2007,7 +2134,9 @@ static void usfm__on_verse(USFM_Parser *p, const USFM_ScanToken *t)
         usfm__diag(p, USFM_DIAGNOSTIC_INVALID_NUMBER, arg, USFM_M_V);
     }
     usfm__close_top(p);
-    if (ast->chapter_count == 0) {
+    /* No open chapter (before the first \c, or after \id / \periph):
+     * the verse belongs to no chapter. */
+    if (!p->chapter_open) {
         usfm__diag(p, USFM_DIAGNOSTIC_VERSE_BEFORE_CHAPTER, t->tok.span, USFM_M_V);
     } else {
         ref.chapter = ast->chapters[ast->chapter_count - 1].number;
@@ -2350,7 +2479,13 @@ static void usfm__on_sidebar(USFM_Parser *p, const USFM_ScanToken *t)
 {
     uint32_t open = usfm__find_kind(p, USFM_AST_SIDEBAR);
     usfm__trim_last_text(p);
-    if (open != 0) usfm__close_to_depth(p, open - 1);   /* sidebars can't nest */
+    if (open != 0) {
+        /* Sidebars can't nest: the open one was never closed by \esbe. */
+        const USFM_Node *n = &p->ast->nodes[p->stack[open - 1].node];
+        usfm__close_to_depth(p, open);
+        usfm__diag(p, USFM_DIAGNOSTIC_UNCLOSED_MARKER, n->span, n->marker);
+        usfm__close_top(p);
+    }
     usfm__close_to_block(p, 0);
     usfm__open_tok(p, USFM_AST_SIDEBAR, t, 0, 0);
 }
@@ -2438,7 +2573,12 @@ static void usfm__on_marker(USFM_Parser *p, USFM_ScanToken *t)
     case USFM_ROLE_SIDEBAR_END: usfm__on_sidebar_end(p, t); break;
     case USFM_ROLE_PERIPH: usfm__on_periph(p, t); break;
     case USFM_ROLE_FIGURE: usfm__on_figure(p, t); break;
-    default: usfm__on_unknown(p, t); break;
+    default:
+        /* Unreachable: every generated row has one of the roles above.
+         * Release builds fall back to treating the marker as unknown. */
+        USFM_ASSERT(0);
+        usfm__on_unknown(p, t);
+        break;
     }
 }
 
@@ -2480,6 +2620,9 @@ static void usfm__finish(USFM_Parser *p)
     }
 }
 
+/* Cap on the initial node-array estimate (1 << 20 nodes = 20 MiB). */
+#define USFM__NODE_ESTIMATE_MAX (1u << 20)
+
 USFM_API USFM_Ast *USFM_Ast_ParseOpts(const char *input, uint32_t input_length,
                                       const USFM_Config *config, uint32_t flags,
                                       const USFM_Alc *alc_in, USFM_Err *err)
@@ -2489,6 +2632,7 @@ USFM_API USFM_Ast *USFM_Ast_ParseOpts(const char *input, uint32_t input_length,
     USFM_Parser p;
     const char *text = input != NULL ? input : "";
     uint8_t version = config != NULL ? config->version : (uint8_t)USFM_VERSION_AUTO;
+    uint32_t estimate;
     void *grown;
 
     usfm__set_err(err, USFM_OK, 0);
@@ -2529,8 +2673,12 @@ USFM_API USFM_Ast *USFM_Ast_ParseOpts(const char *input, uint32_t input_length,
     ast->input_length = input_length;
 
     /* Initial node capacity from the input length (WEB averages about
-     * one node per 12 bytes); grown x2 as needed. */
-    grown = usfm__grow(alc, NULL, &ast->node_capacity, sizeof(USFM_Node), input_length / 8u + 16u);
+     * one node per 12 bytes); grown x2 as needed. The estimate is capped
+     * so a huge input never fails on the estimate alone: past the cap,
+     * growth allocates only what the tree really needs. */
+    estimate = input_length / 8u + 16u;
+    if (estimate > USFM__NODE_ESTIMATE_MAX) estimate = USFM__NODE_ESTIMATE_MAX;
+    grown = usfm__grow(alc, NULL, &ast->node_capacity, sizeof(USFM_Node), estimate);
     if (grown == NULL) {
         USFM_Ast_Free(ast);
         usfm__set_err(err, USFM_ERR_NOMEM, 0);
