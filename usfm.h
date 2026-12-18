@@ -1948,6 +1948,59 @@ static uint32_t usfm__attr_end_blocks(USFM_Scanner *s, uint32_t i)
 }
 #endif /* USFM__USE_BLOCKS */
 
+/* Forces inlining of the small scanner helpers the main scan loop and
+ * the parser's fast path share: without it the scalar build stops
+ * inlining them into usfm__scan_next_with (measured: 2-3% slower on
+ * plain text). */
+#if defined(__GNUC__) || defined(__clang__)
+#  define USFM__INLINE static inline __attribute__((always_inline))
+#elif defined(_MSC_VER)
+#  define USFM__INLINE static __forceinline
+#else
+#  define USFM__INLINE static inline
+#endif
+
+/* An attributes token at s->position, which holds '|' (attributes are
+ * allowed there): the run up to the next backslash that starts neither
+ * an escape nor "\=", without trailing blanks. Shared by the scanner and
+ * the parser's character-span fast path. */
+USFM__INLINE void usfm__scan_attributes(USFM_Scanner *s, USFM_ScanToken *t, int use_blocks)
+{
+    const char *in = s->input;
+    uint32_t start = s->position, i, end;
+#if USFM__USE_BLOCKS
+    i = use_blocks ? usfm__attr_end_blocks(s, start + 1u) : usfm__attr_end_scalar(s, start + 1u);
+#else
+    (void)use_blocks;
+    i = usfm__attr_end_scalar(s, start + 1u);
+#endif
+    end = i;
+    while (end > start + 1 &&      /* bounded by the run */
+           (USFM_ByteClass[(uint8_t)in[end - 1]] & (USFM_BC_SPACE | USFM_BC_NEWLINE))) end--;
+    usfm__tok(t, USFM_TOK_ATTRIBUTES, start, end);
+    s->position = i;
+}
+
+/* A text token at s->position, which starts neither a marker, nor
+ * attributes, nor "//". Shared like usfm__scan_attributes. */
+USFM__INLINE void usfm__scan_text(USFM_Scanner *s, USFM_ScanToken *t, int use_blocks)
+{
+    uint32_t start = s->position, i, first_loose = USFM_NIL;
+    uint8_t flags = 0;
+#if USFM__USE_BLOCKS
+    i = use_blocks ? usfm__text_end_blocks(s, start, &flags, &first_loose)
+                   : usfm__text_end_scalar(s, start, &flags, &first_loose);
+#else
+    (void)use_blocks;
+    i = usfm__text_end_scalar(s, start, &flags, &first_loose);
+#endif
+    USFM_ASSERT(i > start);
+    usfm__tok(t, USFM_TOK_TEXT, start, i);
+    t->first_loose = first_loose;
+    t->tok.level_flags = flags;
+    s->position = i;
+}
+
 /* Returns 1 and fills *t, or 0 at end of input. Every call that
  * returns 1 consumes at least one byte, so a caller's loop is bounded
  * by the input length. use_blocks selects the cached-block loops (when
@@ -1956,11 +2009,7 @@ static int usfm__scan_next_with(USFM_Scanner *s, USFM_ScanToken *t, int use_bloc
 {
     const char *in = s->input;
     uint32_t len = s->length;
-    uint32_t start, i, first_loose = USFM_NIL;
-    uint8_t flags = 0;
-#if !USFM__USE_BLOCKS
-    (void)use_blocks;
-#endif
+    uint32_t start;
     if (s->expect_arg != USFM_ARG_NONE) {
         uint8_t mode = s->expect_arg;
         s->expect_arg = USFM_ARG_NONE;
@@ -1970,17 +2019,7 @@ static int usfm__scan_next_with(USFM_Scanner *s, USFM_ScanToken *t, int use_bloc
     if (start >= len) return 0;
     if (in[start] == '\\' && !usfm__is_escape(in, len, start)) return usfm__scan_marker(s, t);
     if (in[start] == '|' && s->pipe_is_attr) {
-        uint32_t end;
-#if USFM__USE_BLOCKS
-        i = use_blocks ? usfm__attr_end_blocks(s, start + 1u) : usfm__attr_end_scalar(s, start + 1u);
-#else
-        i = usfm__attr_end_scalar(s, start + 1u);
-#endif
-        end = i;
-        while (end > start + 1 &&
-               (USFM_ByteClass[(uint8_t)in[end - 1]] & (USFM_BC_SPACE | USFM_BC_NEWLINE))) end--;
-        usfm__tok(t, USFM_TOK_ATTRIBUTES, start, end);
-        s->position = i;
+        usfm__scan_attributes(s, t, use_blocks);
         return 1;
     }
     if (in[start] == '/' && start + 1 < len && in[start + 1] == '/') {
@@ -1988,17 +2027,7 @@ static int usfm__scan_next_with(USFM_Scanner *s, USFM_ScanToken *t, int use_bloc
         s->position = start + 2;
         return 1;
     }
-#if USFM__USE_BLOCKS
-    i = use_blocks ? usfm__text_end_blocks(s, start, &flags, &first_loose)
-                   : usfm__text_end_scalar(s, start, &flags, &first_loose);
-#else
-    i = usfm__text_end_scalar(s, start, &flags, &first_loose);
-#endif
-    USFM_ASSERT(i > start);
-    usfm__tok(t, USFM_TOK_TEXT, start, i);
-    t->first_loose = first_loose;
-    t->tok.level_flags = flags;
-    s->position = i;
+    usfm__scan_text(s, t, use_blocks);
     return 1;
 }
 
@@ -2107,7 +2136,9 @@ typedef struct USFM_Parser {
                                            by \id and \periph */
     uint8_t          check_utf8;        /* validate TEXT, ARGUMENT and
                                            ATTRIBUTES runs */
-    uint8_t          reserved[2];
+    uint8_t          fast;              /* use the character-span fast path
+                                           (0 only in tests, as the reference) */
+    uint8_t          reserved[1];
     uint32_t         depth;
     uint32_t         last_end;          /* end of the last token placed */
     uint32_t         text_node;         /* last TEXT node made from a TEXT
@@ -2684,7 +2715,7 @@ static void usfm__diag(USFM_Parser *p, uint16_t code, USFM_Span span, USFM_Marke
 
 /* Appends a node as a child of the top frame. Returns its index, or
  * USFM_NIL (and sets p->failed) if the node array can't grow. */
-static uint32_t usfm__append(USFM_Parser *p, uint8_t kind, USFM_Span span,
+USFM__INLINE uint32_t usfm__append(USFM_Parser *p, uint8_t kind, USFM_Span span,
                              USFM_Marker marker, uint8_t level_flags)
 {
     USFM_Ast *ast = p->ast;
@@ -3371,6 +3402,109 @@ static int usfm__closer_ahead(USFM_Parser *p, USFM_Marker marker, uint32_t name_
     return found && last >= pos;
 }
 
+/* Closes the top frame, a character span whose end marker ends at
+ * `end`, as usfm__on_close does. Returns 1 if the fast path may go on:
+ * the new top frame is PARA, CELL, NOTE or CHAR. */
+USFM__INLINE int usfm__fast_close(USFM_Parser *p, uint32_t end)
+{
+    uint8_t top;
+    if (end > p->last_end) p->last_end = end;
+    usfm__close_top(p);
+    top = usfm__top_kind(p);
+    return top == USFM_AST_PARA || top == USFM_AST_CELL || top == USFM_AST_NOTE ||
+           top == USFM_AST_CHAR;
+}
+
+/* Byte compare for the fast path's closer check. The opening marker is
+ * short ("\\" + optional "+" + name, typically 2-6 bytes), and a memcmp
+ * call costs more than the compare (1.6% of instructions on
+ * WEB-STRONGS). Bounded: n iterations at most. */
+USFM__INLINE int usfm__same_bytes(const char *a, const char *b, uint32_t n)
+{
+    uint32_t i;
+    for (i = 0; i < n; i++) {
+        if (a[i] != b[i]) return 0;
+    }
+    return 1;
+}
+
+/* Character-span fast path (docs/superpowers/specs/
+ * 2026-11-18-merged-parser-loop-design.md). Right after a character span
+ * opens, reads its text, attributes and own closer, then any text after
+ * the closer, without going round the main loop: no token struct is
+ * handed over, no push-back check, no dispatch. Each token is scanned by
+ * the scanner's own helpers and handled exactly as the generic handler
+ * would handle it for the same top frame, so the tree, diagnostics and
+ * parser state are identical. Anything else is left to the main loop; a
+ * marker already scanned is handed over through the push-back slot.
+ * Bounded: each pass consumes input or returns. */
+static void usfm__char_body_fast(USFM_Parser *p, uint32_t open_offset, uint32_t open_length)
+{
+    USFM_Scanner *s = &p->scan;
+    const char *in = s->input;
+    uint32_t len = s->length;
+    USFM_ScanToken t;
+    int closed = 0;
+    for (;;) {
+        uint32_t pos = s->position, node;
+        uint8_t top = usfm__top_kind(p);
+        if (p->failed || pos >= len) return;
+        USFM_ASSERT(s->expect_arg == USFM_ARG_NONE && !p->has_peeked);
+        USFM_ASSERT(closed || top == USFM_AST_CHAR);
+        if (in[pos] == '\\' && !usfm__is_escape(in, len, pos)) {
+            if (closed) return;         /* the next marker: the main loop's */
+            /* The usual closer repeats the opening marker byte for byte
+             * ("\\+w" ... "\\+w*"); it then classifies exactly as the
+             * opening marker did, so it matches the top frame. Any other
+             * spelling goes through the scanner and usfm__frame_matches. */
+            if (len - pos > open_length &&
+                usfm__same_bytes(in + pos, in + open_offset, open_length) && in[pos + open_length] == '*') {
+                uint32_t end = pos + open_length + 1u;
+                s->position = end;
+                closed = 1;
+                if (!usfm__fast_close(p, end)) return;
+                USFM_ASSERT(s->position > pos);
+                continue;
+            }
+            usfm__scan_marker(s, &t);
+            if (t.tok.kind == USFM_TOK_MARKER_END && t.name_length != 0 &&
+                usfm__frame_matches(p, &p->stack[p->depth - 1], &t)) {
+                closed = 1;
+                if (!usfm__fast_close(p, usfm__tok_end(&t))) return;
+                USFM_ASSERT(s->position > pos);
+                continue;
+            }
+            usfm__push_back(p, &t);
+            return;
+        }
+        /* The top frame is PARA, CELL, NOTE or CHAR here; this is the value
+         * usfm__next computes for those. */
+        s->pipe_is_attr = (uint8_t)(top == USFM_AST_CHAR);
+        if (in[pos] == '|' && s->pipe_is_attr) {
+            usfm__scan_attributes(s, &t, USFM__USE_BLOCKS);
+            if (p->check_utf8) usfm__check_utf8(p, &t);
+            usfm__append(p, USFM_AST_ATTRIBUTES, t.tok.span, USFM_M_NONE,
+                         (uint8_t)(t.tok.level_flags & USFM_TF_INVALID_UTF8));
+            USFM_ASSERT(s->position > pos);
+            continue;
+        }
+        if (in[pos] == '/' && pos + 1 < len && in[pos + 1] == '/') return;
+        usfm__scan_text(s, &t, USFM__USE_BLOCKS);
+        if (p->check_utf8) usfm__check_utf8(p, &t);
+        /* usfm__on_text for a PARA, CELL, NOTE or CHAR top frame: no blank
+         * skip, and no implied paragraph. */
+        node = usfm__append(p, USFM_AST_TEXT, t.tok.span, USFM_M_NONE,
+                            (uint8_t)(t.tok.level_flags &
+                                      (USFM_TEXT_FLAGS_COOK | USFM_TF_INVALID_UTF8)));
+        if (node != USFM_NIL) {
+            p->text_node = node;
+            p->text_offset = t.tok.span.offset;
+            p->text_first_loose = t.first_loose;
+        }
+        USFM_ASSERT(s->position > pos);
+    }
+}
+
 /* A plain (non-\+) character marker inside open character spans closes
  * them, innermost first, until one whose end marker is still ahead
  * (usfm__closer_ahead); it nests inside that one. Note parts are never
@@ -3389,7 +3523,12 @@ static void usfm__on_char(USFM_Parser *p, const USFM_ScanToken *t)
             usfm__close_implicit(p);
         }
     }
-    usfm__open_tok(p, USFM_AST_CHAR, t, t->tok.level_flags, 0);
+    if (usfm__open_tok(p, USFM_AST_CHAR, t, t->tok.level_flags, 0) != USFM_NIL && p->fast &&
+        !p->has_peeked) {
+        /* The opening marker's bytes: "\\", an optional "+", the name. */
+        usfm__char_body_fast(p, t->tok.span.offset,
+                             t->name_offset + t->name_length - t->tok.span.offset);
+    }
 }
 
 static void usfm__on_attributes(USFM_Parser *p, const USFM_ScanToken *t)
@@ -3643,9 +3782,11 @@ static void usfm__finish(USFM_Parser *p)
 /* Cap on the initial node-array estimate (1 << 20 nodes = 20 MiB). */
 #define USFM__NODE_ESTIMATE_MAX (1u << 20)
 
-USFM_API USFM_Ast *USFM_Ast_ParseOpts(const char *input, uint32_t input_length,
-                                      const USFM_Config *config, uint32_t flags,
-                                      const USFM_Alc *alc_in, USFM_Err *err)
+/* USFM_Ast_ParseOpts with the character-span fast path on or off. Off
+ * is the reference the tests compare the fast path with. */
+static USFM_Ast *usfm__parse_opts_impl(const char *input, uint32_t input_length,
+                                       const USFM_Config *config, uint32_t flags,
+                                       const USFM_Alc *alc_in, USFM_Err *err, int fast)
 {
     const USFM_Alc *alc = usfm__alc_or_default(alc_in);
     USFM_Ast *ast;
@@ -3716,6 +3857,7 @@ USFM_API USFM_Ast *USFM_Ast_ParseOpts(const char *input, uint32_t input_length,
     memset(&p, 0, sizeof p);
     p.ast = ast;
     p.version_auto = version == USFM_VERSION_AUTO;
+    p.fast = (uint8_t)(fast != 0);
     p.check_utf8 = (flags & USFM_PARSE_NO_UTF8_CHECK) == 0;
 #if USFM__UTF8_SIMD
     /* Valid as a whole means every run is valid: bytes outside runs are
@@ -3744,6 +3886,13 @@ USFM_API USFM_Ast *USFM_Ast_ParseOpts(const char *input, uint32_t input_length,
         usfm__set_err(err, USFM_ERR_NOMEM, ast->first_dropped_offset);
     }
     return ast;
+}
+
+USFM_API USFM_Ast *USFM_Ast_ParseOpts(const char *input, uint32_t input_length,
+                                      const USFM_Config *config, uint32_t flags,
+                                      const USFM_Alc *alc_in, USFM_Err *err)
+{
+    return usfm__parse_opts_impl(input, input_length, config, flags, alc_in, err, 1);
 }
 
 USFM_API USFM_Ast *USFM_Ast_Parse(const char *input, uint32_t input_length,
