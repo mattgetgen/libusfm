@@ -120,15 +120,20 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
         USFM_Alc ref_alc = alc;
         USFM_Err ref_err;
         USFM_Ast *ref;
+        USFM__ParseHooks generic;
         ref_state.live_bytes = 0;
         ref_state.calls_left = (data[1] & 0x80) ? (uint32_t)(data[1] & 0x3F) : UINT32_MAX;
         ref_alc.ctx = &ref_state;
+        memset(&generic, 0, sizeof generic);
         ref = usfm__parse_opts_impl((const char *)data + 2, (uint32_t)(size - 2), &config, flags,
-                                    &ref_alc, &ref_err, 0);
-        if (check_same_parse(ast, &err, ref, &ref_err, "fuzz") != 0) abort();
+                                    &ref_alc, &ref_err, &generic);
+        if (check_same_parse(ast, &err, ref, &ref_err, "fuzz (fast path)") != 0) abort();
         USFM_Ast_Free(ref);
         if (ref_state.live_bytes != 0) abort();
     }
+    /* The UTF-8 validation must match the always-per-run reference. */
+    if (check_utf8_reference((const char *)data + 2, (uint32_t)(size - 2), &config, flags,
+                             "fuzz") != 0) abort();
     if (ast == NULL) {
         if (state.live_bytes != 0) abort();
         if (err.code == USFM_ERR_UNSUPPORTED_ENCODING) {

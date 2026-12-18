@@ -14,8 +14,8 @@ static USFM_Ast *parse_with_version(const char *usfm, uint8_t version)
     return USFM_Ast_Parse(usfm, (uint32_t)strlen(usfm), &config, &err);
 }
 
-/* Every tree and diagnostics check also parses with the fast path off
- * and requires an identical result. */
+/* Every tree and diagnostics check also parses with the fast path off,
+ * and with per-run UTF-8 checks, and requires identical results. */
 static void check_fast_equal_at(const char *file, int line, const char *usfm, uint8_t version)
 {
     USFM_Config config;
@@ -27,6 +27,11 @@ static void check_fast_equal_at(const char *file, int line, const char *usfm, ui
     if (check_fast_path(usfm, (uint32_t)strlen(usfm), &config, 0, label) != 0) {
         usfm_test_failures++;
         fprintf(stderr, "%s: fast path differs for: %s\n", label, usfm);
+    }
+    usfm_test_checks++;
+    if (check_utf8_reference(usfm, (uint32_t)strlen(usfm), &config, 0, label) != 0) {
+        usfm_test_failures++;
+        fprintf(stderr, "%s: UTF-8 validation differs from the reference for: %s\n", label, usfm);
     }
 }
 
