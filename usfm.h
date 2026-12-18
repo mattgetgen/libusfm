@@ -159,7 +159,11 @@ typedef struct USFM_Span {
     uint32_t length;                    /* byte length */
 } USFM_Span;
 
-typedef enum USFM_Status {
+/* Enum types are never used for storage: every struct field, parameter
+ * and return value that holds an enum value is a fixed-width integer
+ * (uint8_t, uint16_t or uint32_t), so the ABI does not depend on how a
+ * compiler sizes enums (for example -fshort-enums). */
+enum USFM_Status {
     USFM_OK = 0,
     USFM_ERR_CAPACITY,                  /* reserved: caller's output buffer
                                            too small (no v0.1 function
@@ -169,12 +173,12 @@ typedef enum USFM_Status {
     USFM_ERR_INVALID_ARG,
     USFM_ERR_NOMEM,                     /* allocator returned NULL */
     USFM_ERR_NO_ALLOCATOR               /* NULL allocator + USFM_NO_LIBC */
-} USFM_Status;
+};
 
 /* Filled by every function that can fail (pass NULL to ignore). */
 typedef struct USFM_Err {
     const char *msg;                    /* static string, never NULL */
-    uint32_t    code;                   /* USFM_Status */
+    uint32_t    code;                   /* enum USFM_Status */
     uint32_t    pos;                    /* byte offset reached in input */
 } USFM_Err;
 
@@ -1218,10 +1222,13 @@ USFM_API const char *USFM_DiagnosticCode_GetMessage(uint16_t code)
 
 /* ===== Marker lookup ===== */
 
-/* Returns the USFM_MarkerRows index of an exact key, or USFM_ROW_NONE. */
+/* Returns the USFM_MarkerRows index of an exact key, or USFM_ROW_NONE.
+ * Names are compared with a byte loop, not memcmp: they are at most
+ * USFM_MARKER_NAME_MAX bytes, and a memcmp call in this hot path costs
+ * more than the compare (about 2% of parse instructions on WEB). */
 static uint32_t usfm__marker_find(const char *name, uint32_t length)
 {
-    uint32_t slot, index;
+    uint32_t slot, index, i;
     const USFM_MarkerRow *row;
     if (length == 0 || length > USFM_MARKER_NAME_MAX) return USFM_ROW_NONE;
     slot = usfm__marker_slot(usfm__marker_hash(name, length),
@@ -1229,8 +1236,9 @@ static uint32_t usfm__marker_find(const char *name, uint32_t length)
     index = USFM_MarkerSlots[slot];
     if (index == 0) return USFM_ROW_NONE;
     row = &USFM_MarkerRows[index - 1];
-    if (row->name_length != length || memcmp(row->name, name, length) != 0) {
-        return USFM_ROW_NONE;
+    if (row->name_length != length) return USFM_ROW_NONE;
+    for (i = 0; i < length; i++) {      /* bounded: length <= NAME_MAX */
+        if (row->name[i] != name[i]) return USFM_ROW_NONE;
     }
     return index - 1;
 }
@@ -2672,13 +2680,16 @@ USFM_API USFM_Ast *USFM_Ast_ParseOpts(const char *input, uint32_t input_length,
     ast->input = text;
     ast->input_length = input_length;
 
-    /* Initial node capacity from the input length (WEB averages about
-     * one node per 12 bytes); grown x2 as needed. The estimate is capped
+    /* Initial node capacity from the input length: about one node per 6
+     * bytes (WEB averages one per 7, so most books never grow). It is
+     * allocated at exactly this size, not rounded up to a power of two,
+     * and grown x2 only if the tree needs more. The estimate is capped
      * so a huge input never fails on the estimate alone: past the cap,
      * growth allocates only what the tree really needs. */
-    estimate = input_length / 8u + 16u;
+    estimate = input_length / 6u + 16u;
     if (estimate > USFM__NODE_ESTIMATE_MAX) estimate = USFM__NODE_ESTIMATE_MAX;
-    grown = usfm__grow(alc, NULL, &ast->node_capacity, sizeof(USFM_Node), estimate);
+    grown = usfm__alloc(alc, (size_t)estimate * sizeof(USFM_Node));
+    if (grown != NULL) ast->node_capacity = estimate;
     if (grown == NULL) {
         USFM_Ast_Free(ast);
         usfm__set_err(err, USFM_ERR_NOMEM, 0);
