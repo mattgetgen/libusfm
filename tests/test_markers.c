@@ -3,19 +3,33 @@ static void test_every_row_finds_itself(void)
     size_t count = sizeof USFM_MarkerRows / sizeof USFM_MarkerRows[0];
     for (size_t i = 0; i < count; i++) {
         const USFM_MarkerRow *row = &USFM_MarkerRows[i];
-        CHECK_EQ(row->name_length, strlen(row->name));
-        CHECK_EQ(usfm__marker_find(row->name, row->name_length), i);
+        char name[USFM_MARKER_NAME_MAX + 1], padded[USFM_MARKER_NAME_MAX + 16];
+        marker_row_name(i, name);
+        CHECK_EQ(row->name_length, strlen(name));
+        CHECK_EQ(usfm__marker_find(name, row->name_length, row->name_length), i);
+        /* With bytes readable past the name (the 8-byte load path), and
+         * whatever they hold. */
+        memset(padded, 'x', sizeof padded);
+        memcpy(padded, name, row->name_length);
+        CHECK_EQ(usfm__marker_find(padded, row->name_length, sizeof padded), i);
+        /* One byte longer or shorter is a different name. */
+        CHECK(usfm__marker_find(padded, row->name_length + 1u, sizeof padded) != i);
+        if (row->name_length > 1u) {
+            CHECK(usfm__marker_find(padded, row->name_length - 1u, sizeof padded) != i);
+        }
     }
 }
 
 static void test_unknown_names_miss(void)
 {
-    CHECK_EQ(usfm__marker_find("zzz", 3), USFM_ROW_NONE);
-    CHECK_EQ(usfm__marker_find("q2", 2), USFM_ROW_NONE);      /* levels are not keys */
-    CHECK_EQ(usfm__marker_find("qt-s", 4), USFM_ROW_NONE);    /* suffixes are not keys */
-    CHECK_EQ(usfm__marker_find("P", 1), USFM_ROW_NONE);       /* case-sensitive */
-    CHECK_EQ(usfm__marker_find("", 0), USFM_ROW_NONE);
-    CHECK_EQ(usfm__marker_find("xtSeeAlsoX", 10), USFM_ROW_NONE);
+    CHECK_EQ(usfm__marker_find("zzz", 3, 3), USFM_ROW_NONE);
+    CHECK_EQ(usfm__marker_find("q2", 2, 2), USFM_ROW_NONE);      /* levels are not keys */
+    CHECK_EQ(usfm__marker_find("qt-s", 4, 4), USFM_ROW_NONE);    /* suffixes are not keys */
+    CHECK_EQ(usfm__marker_find("P", 1, 1), USFM_ROW_NONE);       /* case-sensitive */
+    CHECK_EQ(usfm__marker_find("", 0, 0), USFM_ROW_NONE);
+    CHECK_EQ(usfm__marker_find("xtSeeAlsoX", 10, 10), USFM_ROW_NONE);
+    CHECK_EQ(usfm__marker_find("xtSeeAlsX", 9, 9), USFM_ROW_NONE);  /* 9th byte differs */
+    CHECK_EQ(usfm__marker_find("ytSeeAlso", 9, 9), USFM_ROW_NONE);  /* 1st byte differs */
 }
 
 static void test_name_max_is_longest_key(void)
@@ -34,15 +48,15 @@ static void test_slots_are_collision_free(void)
     size_t used = 0;
     CHECK(USFM_MARKER_SLOT_COUNT >= count);
     for (size_t s = 0; s < USFM_MARKER_SLOT_COUNT; s++) {
-        if (USFM_MarkerSlots[s] != 0) used++;
+        if (USFM_MarkerSlots[s] != USFM_MARKER_SLOT_EMPTY) used++;
     }
     CHECK_EQ(used, count);
 }
 
 static void test_k1_is_a_paragraph(void)
 {
-    uint32_t k = usfm__marker_find("k", 1);
-    uint32_t k1 = usfm__marker_find("k1", 2);
+    uint32_t k = usfm__marker_find("k", 1, 1);
+    uint32_t k1 = usfm__marker_find("k1", 2, 2);
     CHECK(k != USFM_ROW_NONE && k1 != USFM_ROW_NONE);
     CHECK_EQ(USFM_MarkerRows[k].role, USFM_ROLE_CHAR);
     CHECK_EQ(USFM_MarkerRows[k1].role, USFM_ROLE_PARA);
@@ -88,7 +102,8 @@ static void test_role_spot_checks(void)
         { "ms2e", USFM_ROLE_PARA, 2, USFM_MP_HEADING },
     };
     for (size_t i = 0; i < sizeof cases / sizeof cases[0]; i++) {
-        uint32_t row = usfm__marker_find(cases[i].name, (uint32_t)strlen(cases[i].name));
+        uint32_t row = usfm__marker_find(cases[i].name, (uint32_t)strlen(cases[i].name),
+                                         (uint32_t)strlen(cases[i].name));
         CHECK(row != USFM_ROW_NONE);
         if (row == USFM_ROW_NONE) continue;
         CHECK_EQ(USFM_MarkerRows[row].role, cases[i].role);
@@ -100,9 +115,9 @@ static void test_role_spot_checks(void)
 static void test_lookup_respects_length(void)
 {
     /* Names are spans into the input, not NUL-terminated strings. */
-    CHECK_EQ(usfm__marker_find("pxx", 1), usfm__marker_find("p", 1));
-    CHECK_EQ(usfm__marker_find("ndx", 2), usfm__marker_find("nd", 2));
-    CHECK_EQ(usfm__marker_find("\xc3\xa9", 2), USFM_ROW_NONE);
+    CHECK_EQ(usfm__marker_find("pxx", 1, 3), usfm__marker_find("p", 1, 1));
+    CHECK_EQ(usfm__marker_find("ndx", 2, 3), usfm__marker_find("nd", 2, 2));
+    CHECK_EQ(usfm__marker_find("\xc3\xa9", 2, 2), USFM_ROW_NONE);
 }
 
 /* usfm__on_marker's default case is unreachable only if every row has
@@ -123,8 +138,9 @@ static uint32_t linear_find(const char *name, uint32_t length)
 {
     size_t count = sizeof USFM_MarkerRows / sizeof USFM_MarkerRows[0];
     for (size_t i = 0; i < count; i++) {
+        char row_name[USFM_MARKER_NAME_MAX + 1];
         if (USFM_MarkerRows[i].name_length == length &&
-            memcmp(USFM_MarkerRows[i].name, name, length) == 0) return (uint32_t)i;
+            memcmp(marker_row_name(i, row_name), name, length) == 0) return (uint32_t)i;
     }
     return USFM_ROW_NONE;
 }
@@ -140,7 +156,7 @@ static void test_lookup_matches_linear_scan(void)
         for (uint32_t n = 0; n < total; n++) {
             uint32_t v = n;
             for (uint32_t k = 0; k < length; k++) { name[k] = (char)('a' + v % 26); v /= 26; }
-            if (usfm__marker_find(name, length) != linear_find(name, length)) mismatches++;
+            if (usfm__marker_find(name, length, length) != linear_find(name, length)) mismatches++;
         }
     }
     CHECK_EQ(mismatches, 0);

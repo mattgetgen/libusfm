@@ -368,26 +368,27 @@ bool CodeGen_Utf8Dfa_Serialize(const uint64_t table[256], CodeGen_WriteBuffer *b
     return CodeGen_Block_Finish(buffer, &temp, current_hash, "utf8_dfa");
 }
 
-/* Seeds tried per table size, and the largest size tried (as a multiple
- * of the key count). Both bound the search so codegen always ends. */
+/* Seeds tried per table size, and the largest table tried (2^bits
+ * slots). Both bound the search so codegen always ends. */
 #define CODEGEN_HASH_SEED_LIMIT 65536u
-#define CODEGEN_HASH_SIZE_FACTOR 64u
+#define CODEGEN_HASH_MAX_BITS 16u
 
 typedef struct {
-    uint32_t seed;
+    uint64_t seed;
+    uint32_t slot_bits;
     uint32_t slot_count;
     size_t name_max;
     uint16_t *slots;        /* slot -> row index + 1; 0 = empty */
 } CodeGen_PerfectHash;
 
-/* Finds the smallest slot count (and a seed) that puts every key in
- * its own slot. Prints an error and returns false if the bounds are hit
+/* Finds the smallest power-of-two slot count (and a seed) that puts
+ * every key in its own slot. Prints an error and returns false if the bounds are hit
  * or two keys have identical hash input. */
 bool CodeGen_PerfectHash_Search(const CodeGen_MarkerDef *defs, size_t count,
     CodeGen_PerfectHash *out)
 {
     assert(count > 0 && count < 0xFFFF);
-    uint32_t *hashes = malloc(count * sizeof *hashes);
+    uint64_t *hashes = malloc(count * sizeof *hashes);
     assert(hashes != NULL);
     size_t name_max = 0;
     for (size_t i = 0; i < count; i++)
@@ -399,7 +400,15 @@ bool CodeGen_PerfectHash_Search(const CodeGen_MarkerDef *defs, size_t count,
             free(hashes);
             return false;
         }
-        hashes[i] = usfm__marker_hash(defs[i].name, (uint32_t)length);
+        if (length > 9)
+        {
+            printf("CodeGen Error: marker name \"%s\" is longer than 9 bytes (the key "
+                "format holds 8 bytes plus a tail byte)\n", defs[i].name);
+            free(hashes);
+            return false;
+        }
+        hashes[i] = usfm__marker_hash(usfm__name_key(defs[i].name, (uint32_t)length,
+            (uint32_t)length), (uint32_t)length);
         if (length > name_max)
         {
             name_max = length;
@@ -415,27 +424,34 @@ bool CodeGen_PerfectHash_Search(const CodeGen_MarkerDef *defs, size_t count,
             if (hashes[i] == hashes[j])
             {
                 printf("CodeGen Error: \"%s\" and \"%s\" have identical hash input; "
-                    "extend usfm__marker_hash\n", defs[i].name, defs[j].name);
+                    "change usfm__marker_hash\n", defs[i].name, defs[j].name);
                 free(hashes);
                 return false;
             }
         }
     }
 
-    uint32_t max_size = (uint32_t)count * CODEGEN_HASH_SIZE_FACTOR;
+    uint32_t max_size = 1u << CODEGEN_HASH_MAX_BITS;
     uint32_t *stamp = calloc(max_size, sizeof *stamp);
     assert(stamp != NULL);
     uint32_t generation = 0;
-    for (uint32_t size = (uint32_t)count; size <= max_size; size++)
+    uint32_t first_bits = 1;
+    while ((1u << first_bits) < count)
     {
+        first_bits++;
+    }
+    for (uint32_t bits = first_bits; bits <= CODEGEN_HASH_MAX_BITS; bits++)
+    {
+        uint32_t size = 1u << bits;
         for (uint32_t k = 0; k < CODEGEN_HASH_SEED_LIMIT; k++)
         {
-            uint32_t seed = (k + 1u) * 0x9E3779B1u;
+            /* Odd 64-bit multipliers spread over the whole range. */
+            uint64_t seed = ((uint64_t)(k + 1u) * UINT64_C(0x9E3779B97F4A7C15)) | 1u;
             generation++;
             bool collision = false;
             for (size_t i = 0; i < count; i++)
             {
-                uint32_t slot = usfm__marker_slot(hashes[i], seed, size);
+                uint32_t slot = usfm__marker_slot(hashes[i], seed, bits);
                 if (stamp[slot] == generation)
                 {
                     collision = true;
@@ -446,15 +462,17 @@ bool CodeGen_PerfectHash_Search(const CodeGen_MarkerDef *defs, size_t count,
             if (!collision)
             {
                 out->seed = seed;
+                out->slot_bits = bits;
                 out->slot_count = size;
                 out->name_max = name_max;
                 out->slots = calloc(size, sizeof *out->slots);
                 assert(out->slots != NULL);
                 for (size_t i = 0; i < count; i++)
                 {
-                    out->slots[usfm__marker_slot(hashes[i], seed, size)] = (uint16_t)(i + 1);
+                    out->slots[usfm__marker_slot(hashes[i], seed, bits)] = (uint16_t)(i + 1);
                 }
-                printf("Perfect hash: %zu keys in %u slots (seed 0x%08x)\n", count, size, seed);
+                printf("Perfect hash: %zu keys in %u slots (seed 0x%016llx)\n", count, size,
+                    (unsigned long long)seed);
                 free(stamp);
                 free(hashes);
                 return true;
@@ -478,16 +496,35 @@ bool CodeGen_MarkerTable_Serialize(CodeGen_WriteBuffer *buffer, uint64_t current
     }
     CodeGen_WriteBuffer temp = CodeGen_WriteBuffer_Temp(buffer->capacity);
     CodeGen_WriteBuffer_Appendf(&temp, "#define USFM_MARKER_NAME_MAX %zuu\n", hash.name_max);
-    CodeGen_WriteBuffer_Appendf(&temp, "#define USFM_MARKER_HASH_SEED 0x%08xu\n", hash.seed);
+    CodeGen_WriteBuffer_Appendf(&temp, "#define USFM_MARKER_HASH_SEED UINT64_C(0x%016llx)\n",
+        (unsigned long long)hash.seed);
+    CodeGen_WriteBuffer_Appendf(&temp, "#define USFM_MARKER_SLOT_BITS %uu\n", hash.slot_bits);
     CodeGen_WriteBuffer_Appendf(&temp, "#define USFM_MARKER_SLOT_COUNT %uu\n", hash.slot_count);
+    /* Key: the first 8 name bytes as a little-endian value, zero-padded;
+     * a 9th byte goes in the row's tail. */
+    CodeGen_WriteBuffer_Appendf(&temp, "static const uint64_t USFM_MarkerKeys[%zu] = {\n", count);
+    for (size_t i = 0; i < count; i++)
+    {
+        const char *name = CodeGen_Markers[i].name;
+        size_t length = strlen(name);
+        uint64_t key = usfm__name_key(name, (uint32_t)length, (uint32_t)length);
+        CodeGen_WriteBuffer_Appendf(&temp, "    UINT64_C(0x%016llx), /* %s */\n",
+            (unsigned long long)key, name);
+    }
+    CodeGen_WriteBuffer_Appendf(&temp, "};\n");
     CodeGen_WriteBuffer_Appendf(&temp, "static const USFM_MarkerRow USFM_MarkerRows[%zu] = {\n", count);
     for (size_t i = 0; i < count; i++)
     {
         const CodeGen_MarkerDef *def = &CodeGen_Markers[i];
-        CodeGen_WriteBuffer_Appendf(&temp, "    { \"%s\", %zu, %s, %u, %s, %s },\n",
-            def->name, strlen(def->name), def->role, def->level, def->props, def->marker);
+        size_t length = strlen(def->name);
+        CodeGen_WriteBuffer_Appendf(&temp, "    { %zu, %s, %u, %s, %s, %u, 0 }, /* %s */\n",
+            length, def->role, def->level, def->props, def->marker,
+            length > 8 ? (unsigned)(uint8_t)def->name[8] : 0u, def->name);
     }
     CodeGen_WriteBuffer_Appendf(&temp, "};\n");
+    /* Slots hold the row index itself, or USFM_MARKER_SLOT_EMPTY. */
+    unsigned empty = count < 255 ? 0xFFu : 0xFFFFu;
+    CodeGen_WriteBuffer_Appendf(&temp, "#define USFM_MARKER_SLOT_EMPTY 0x%Xu\n", empty);
     CodeGen_WriteBuffer_Appendf(&temp, "static const %s USFM_MarkerSlots[%u] = {\n",
         count < 255 ? "uint8_t" : "uint16_t", hash.slot_count);
     for (uint32_t i = 0; i < hash.slot_count; i += 16)
@@ -495,7 +532,8 @@ bool CodeGen_MarkerTable_Serialize(CodeGen_WriteBuffer *buffer, uint64_t current
         CodeGen_WriteBuffer_Appendf(&temp, "   ");
         for (uint32_t j = i; j < i + 16 && j < hash.slot_count; j++)
         {
-            CodeGen_WriteBuffer_Appendf(&temp, " %u,", hash.slots[j]);
+            CodeGen_WriteBuffer_Appendf(&temp, " %u,",
+                hash.slots[j] == 0 ? empty : (unsigned)hash.slots[j] - 1u);
         }
         CodeGen_WriteBuffer_Appendf(&temp, "\n");
     }

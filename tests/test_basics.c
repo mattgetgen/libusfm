@@ -13,8 +13,13 @@ static void test_struct_sizes(void)
 static void test_marker_hash_uses_length(void)
 {
     /* "pp" and "p" share their first byte; the length must separate them. */
-    CHECK(usfm__marker_hash("p", 1) != usfm__marker_hash("pp", 2));
-    CHECK(usfm__marker_hash("add", 3) == usfm__marker_hash("add", 3));
+    CHECK(usfm__marker_hash(usfm__name_key("p", 1, 1), 1) !=
+          usfm__marker_hash(usfm__name_key("pp", 2, 2), 2));
+    CHECK(usfm__marker_hash(usfm__name_key("add", 3, 3), 3) ==
+          usfm__marker_hash(usfm__name_key("add", 3, 3), 3));
+    /* A 9-byte name and its 8-byte prefix share a key. */
+    CHECK(usfm__marker_hash(usfm__name_key("xtSeeAlso", 8, 9), 8) !=
+          usfm__marker_hash(usfm__name_key("xtSeeAlso", 9, 9), 9));
 }
 
 static void test_node_level_and_flags(void)
