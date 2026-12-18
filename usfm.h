@@ -79,10 +79,25 @@ extern "C" {
  *   - Every loop is bounded by the input length or a constant.
  *   - Trees use u32 indices, not pointers. Sizes are u32.
  *   - Zero-copy: all text is a (offset, length) span into the input.
- *   - Malformed USFM is never an error: it produces diagnostics.
+ *   - Malformed USFM is not an error: it produces diagnostics. (The one
+ *     exception is input in an unsupported encoding; see Encoding.)
+ *
+ * Encoding
+ *   Input is UTF-8; a leading EF BB BF is skipped. Invalid UTF-8 gives
+ *   USFM_DIAGNOSTIC_INVALID_UTF8 (one per text, argument or attribute
+ *   run, at its first bad sequence) plus USFM_TF_INVALID_UTF8 on the
+ *   node, and parsing continues, so legacy 8-bit encodings (for example
+ *   converted with TECkit) still parse. USFM_PARSE_NO_UTF8_CHECK turns
+ *   validation off. Input starting with a UTF-16 or UTF-32 byte-order
+ *   mark returns NULL with USFM_ERR_UNSUPPORTED_ENCODING, even with
+ *   validation off. UTF-16 or UTF-32 without a byte-order mark is not
+ *   detected.
  *
  * Failure semantics
- *   NULL                          -> failed, nothing to free (see err)
+ *   NULL                          -> failed, nothing to free; err.code
+ *                                    says why (bad argument, no memory,
+ *                                    input too large, unsupported
+ *                                    encoding, ...)
  *   non-NULL, err.code == OK      -> complete
  *   non-NULL, err.code == NOMEM   -> tree complete, some diagnostics
  *                                    were dropped
@@ -172,7 +187,9 @@ enum USFM_Status {
     USFM_ERR_INPUT_TOO_LARGE,
     USFM_ERR_INVALID_ARG,
     USFM_ERR_NOMEM,                     /* allocator returned NULL */
-    USFM_ERR_NO_ALLOCATOR               /* NULL allocator + USFM_NO_LIBC */
+    USFM_ERR_NO_ALLOCATOR,              /* NULL allocator + USFM_NO_LIBC */
+    USFM_ERR_UNSUPPORTED_ENCODING       /* input starts with a UTF-16 or
+                                           UTF-32 byte-order mark */
 };
 
 /* Filled by every function that can fail (pass NULL to ignore). */
@@ -325,9 +342,18 @@ enum USFM_DiagnosticCode {
     USFM_DIAGNOSTIC_DUPLICATE_STYLE = 16,
     USFM_DIAGNOSTIC_IMPLIED_PARAGRAPH = 17,  /* \v with no paragraph open */
     USFM_DIAGNOSTIC_TOO_DEEP = 18,           /* > USFM_STACK_DEPTH open */
-    USFM_DIAGNOSTIC_CODE_COUNT = 19
+    USFM_DIAGNOSTIC_INVALID_UTF8 = 19,       /* a text, argument or attribute
+                                                run is not valid UTF-8 */
+    USFM_DIAGNOSTIC_CODE_COUNT = 20
 };
 
+/* Diagnostics are kept in emission (parse) order, not sorted by offset;
+ * sort by span.offset if needed. INVALID_UTF8 is emitted when its run is
+ * scanned, so it can precede diagnostics for the owning marker (e.g.
+ * `\c 1\xE9`: INVALID_UTF8 at 4 comes before INVALID_NUMBER at 3). Its
+ * marker is the innermost open container at that moment: text that opens
+ * an implied paragraph reports the enclosing container (NONE at book
+ * level). */
 typedef struct USFM_Diagnostic {
     USFM_Span   span;                   /* bytes at fault; length 0 for
                                            "missing" at offset */
@@ -378,6 +404,9 @@ enum USFM_TokenKind {
 };
 
 /* level_flags: low 4 bits = number (\q2 -> 2), high 4 bits = flags.
+ * The flag groups below share bits, so test a flag only after checking
+ * node->kind (0x80 is USFM_TF_SELF_CLOSED on a MILESTONE but
+ * USFM_TF_INVALID_UTF8 on TEXT, ARGUMENT and ATTRIBUTES).
  * Marker flags: */
 enum {
     USFM_TF_NESTED = 0x10,              /* \+w */
@@ -385,12 +414,15 @@ enum {
     USFM_TF_MILESTONE_END = 0x40,       /* \qt-e */
     USFM_TF_SELF_CLOSED = 0x80          /* milestone ended with \* */
 };
-/* Text flags (TEXT tokens and TEXT nodes only): */
+/* Text flags (TEXT tokens and TEXT nodes; USFM_TF_INVALID_UTF8 also on
+ * ARGUMENT and ATTRIBUTES tokens and nodes): */
 enum {
     USFM_TF_HAS_ESCAPE = 0x10,          /* contains \\ \/ \| \~ \" */
     USFM_TF_HAS_NBSP = 0x20,            /* contains ~ */
     USFM_TF_HAS_LOOSE_WS = 0x40,        /* contains CR, LF or TAB */
-    USFM_TEXT_FLAGS_COOK = 0x70
+    USFM_TEXT_FLAGS_COOK = 0x70,
+    USFM_TF_INVALID_UTF8 = 0x80         /* bytes are not valid UTF-8 (only
+                                           set when validation is on) */
 };
 /* Node flags (PARA nodes only): */
 enum {
@@ -452,7 +484,10 @@ typedef struct USFM_Ast USFM_Ast;       /* opaque */
 
 enum {
     USFM_PARSE_DEFAULT = 0x00,
-    USFM_PARSE_COPY_INPUT = 0x01        /* handle owns a copy of input */
+    USFM_PARSE_COPY_INPUT = 0x01,       /* handle owns a copy of input */
+    USFM_PARSE_NO_UTF8_CHECK = 0x02     /* skip UTF-8 validation: no
+                                           INVALID_UTF8 diagnostics or
+                                           USFM_TF_INVALID_UTF8 flags */
 };
 
 typedef struct USFM_VerseRef {
@@ -757,6 +792,82 @@ static const uint8_t USFM_ByteClass[256] = {
     0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
 };
 // USFM_CODEGEN character_class end
+
+// USFM_CODEGEN utf8_dfa start
+/* USFM_CODEGEN_COMMENT --------------------------------------------------- *
+ * NOTE: This code is generated via codegen. Please do not modify manually!
+ * Last generated: 2026-11-18 14:10:38 GMT
+ * Hash: 7158fc84
+ * USFM_CODEGEN_COMMENT --------------------------------------------------- */
+/* UTF-8 validity as a shift DFA: state = (USFM_Utf8Dfa[byte] >> state)
+ * & 63, starting and accepting at 0; 6 is the error state. */
+static const uint64_t USFM_Utf8Dfa[256] = {
+    0x0006186186186180ull, 0x0006186186186180ull, 0x0006186186186180ull, 0x0006186186186180ull,
+    0x0006186186186180ull, 0x0006186186186180ull, 0x0006186186186180ull, 0x0006186186186180ull,
+    0x0006186186186180ull, 0x0006186186186180ull, 0x0006186186186180ull, 0x0006186186186180ull,
+    0x0006186186186180ull, 0x0006186186186180ull, 0x0006186186186180ull, 0x0006186186186180ull,
+    0x0006186186186180ull, 0x0006186186186180ull, 0x0006186186186180ull, 0x0006186186186180ull,
+    0x0006186186186180ull, 0x0006186186186180ull, 0x0006186186186180ull, 0x0006186186186180ull,
+    0x0006186186186180ull, 0x0006186186186180ull, 0x0006186186186180ull, 0x0006186186186180ull,
+    0x0006186186186180ull, 0x0006186186186180ull, 0x0006186186186180ull, 0x0006186186186180ull,
+    0x0006186186186180ull, 0x0006186186186180ull, 0x0006186186186180ull, 0x0006186186186180ull,
+    0x0006186186186180ull, 0x0006186186186180ull, 0x0006186186186180ull, 0x0006186186186180ull,
+    0x0006186186186180ull, 0x0006186186186180ull, 0x0006186186186180ull, 0x0006186186186180ull,
+    0x0006186186186180ull, 0x0006186186186180ull, 0x0006186186186180ull, 0x0006186186186180ull,
+    0x0006186186186180ull, 0x0006186186186180ull, 0x0006186186186180ull, 0x0006186186186180ull,
+    0x0006186186186180ull, 0x0006186186186180ull, 0x0006186186186180ull, 0x0006186186186180ull,
+    0x0006186186186180ull, 0x0006186186186180ull, 0x0006186186186180ull, 0x0006186186186180ull,
+    0x0006186186186180ull, 0x0006186186186180ull, 0x0006186186186180ull, 0x0006186186186180ull,
+    0x0006186186186180ull, 0x0006186186186180ull, 0x0006186186186180ull, 0x0006186186186180ull,
+    0x0006186186186180ull, 0x0006186186186180ull, 0x0006186186186180ull, 0x0006186186186180ull,
+    0x0006186186186180ull, 0x0006186186186180ull, 0x0006186186186180ull, 0x0006186186186180ull,
+    0x0006186186186180ull, 0x0006186186186180ull, 0x0006186186186180ull, 0x0006186186186180ull,
+    0x0006186186186180ull, 0x0006186186186180ull, 0x0006186186186180ull, 0x0006186186186180ull,
+    0x0006186186186180ull, 0x0006186186186180ull, 0x0006186186186180ull, 0x0006186186186180ull,
+    0x0006186186186180ull, 0x0006186186186180ull, 0x0006186186186180ull, 0x0006186186186180ull,
+    0x0006186186186180ull, 0x0006186186186180ull, 0x0006186186186180ull, 0x0006186186186180ull,
+    0x0006186186186180ull, 0x0006186186186180ull, 0x0006186186186180ull, 0x0006186186186180ull,
+    0x0006186186186180ull, 0x0006186186186180ull, 0x0006186186186180ull, 0x0006186186186180ull,
+    0x0006186186186180ull, 0x0006186186186180ull, 0x0006186186186180ull, 0x0006186186186180ull,
+    0x0006186186186180ull, 0x0006186186186180ull, 0x0006186186186180ull, 0x0006186186186180ull,
+    0x0006186186186180ull, 0x0006186186186180ull, 0x0006186186186180ull, 0x0006186186186180ull,
+    0x0006186186186180ull, 0x0006186186186180ull, 0x0006186186186180ull, 0x0006186186186180ull,
+    0x0006186186186180ull, 0x0006186186186180ull, 0x0006186186186180ull, 0x0006186186186180ull,
+    0x0006186186186180ull, 0x0006186186186180ull, 0x0006186186186180ull, 0x0006186186186180ull,
+    0x001218c192300186ull, 0x001218c192300186ull, 0x001218c192300186ull, 0x001218c192300186ull,
+    0x001218c192300186ull, 0x001218c192300186ull, 0x001218c192300186ull, 0x001218c192300186ull,
+    0x001218c192300186ull, 0x001218c192300186ull, 0x001218c192300186ull, 0x001218c192300186ull,
+    0x001218c192300186ull, 0x001218c192300186ull, 0x001218c192300186ull, 0x001218c192300186ull,
+    0x000648c192300186ull, 0x000648c192300186ull, 0x000648c192300186ull, 0x000648c192300186ull,
+    0x000648c192300186ull, 0x000648c192300186ull, 0x000648c192300186ull, 0x000648c192300186ull,
+    0x000648c192300186ull, 0x000648c192300186ull, 0x000648c192300186ull, 0x000648c192300186ull,
+    0x000648c192300186ull, 0x000648c192300186ull, 0x000648c192300186ull, 0x000648c192300186ull,
+    0x0006486312300186ull, 0x0006486312300186ull, 0x0006486312300186ull, 0x0006486312300186ull,
+    0x0006486312300186ull, 0x0006486312300186ull, 0x0006486312300186ull, 0x0006486312300186ull,
+    0x0006486312300186ull, 0x0006486312300186ull, 0x0006486312300186ull, 0x0006486312300186ull,
+    0x0006486312300186ull, 0x0006486312300186ull, 0x0006486312300186ull, 0x0006486312300186ull,
+    0x0006486312300186ull, 0x0006486312300186ull, 0x0006486312300186ull, 0x0006486312300186ull,
+    0x0006486312300186ull, 0x0006486312300186ull, 0x0006486312300186ull, 0x0006486312300186ull,
+    0x0006486312300186ull, 0x0006486312300186ull, 0x0006486312300186ull, 0x0006486312300186ull,
+    0x0006486312300186ull, 0x0006486312300186ull, 0x0006486312300186ull, 0x0006486312300186ull,
+    0x0006186186186186ull, 0x0006186186186186ull, 0x000618618618618cull, 0x000618618618618cull,
+    0x000618618618618cull, 0x000618618618618cull, 0x000618618618618cull, 0x000618618618618cull,
+    0x000618618618618cull, 0x000618618618618cull, 0x000618618618618cull, 0x000618618618618cull,
+    0x000618618618618cull, 0x000618618618618cull, 0x000618618618618cull, 0x000618618618618cull,
+    0x000618618618618cull, 0x000618618618618cull, 0x000618618618618cull, 0x000618618618618cull,
+    0x000618618618618cull, 0x000618618618618cull, 0x000618618618618cull, 0x000618618618618cull,
+    0x000618618618618cull, 0x000618618618618cull, 0x000618618618618cull, 0x000618618618618cull,
+    0x000618618618618cull, 0x000618618618618cull, 0x000618618618618cull, 0x000618618618618cull,
+    0x000618618618619eull, 0x0006186186186192ull, 0x0006186186186192ull, 0x0006186186186192ull,
+    0x0006186186186192ull, 0x0006186186186192ull, 0x0006186186186192ull, 0x0006186186186192ull,
+    0x0006186186186192ull, 0x0006186186186192ull, 0x0006186186186192ull, 0x0006186186186192ull,
+    0x0006186186186192ull, 0x00061861861861a4ull, 0x0006186186186192ull, 0x0006186186186192ull,
+    0x00061861861861aaull, 0x0006186186186198ull, 0x0006186186186198ull, 0x0006186186186198ull,
+    0x00061861861861b0ull, 0x0006186186186186ull, 0x0006186186186186ull, 0x0006186186186186ull,
+    0x0006186186186186ull, 0x0006186186186186ull, 0x0006186186186186ull, 0x0006186186186186ull,
+    0x0006186186186186ull, 0x0006186186186186ull, 0x0006186186186186ull, 0x0006186186186186ull,
+};
+// USFM_CODEGEN utf8_dfa end
 
 // USFM_CODEGEN marker_table start
 /* USFM_CODEGEN_COMMENT --------------------------------------------------- *
@@ -1152,6 +1263,7 @@ static const char *usfm__status_message(uint32_t code)
     case USFM_ERR_INVALID_ARG: return "invalid argument";
     case USFM_ERR_NOMEM: return "out of memory";
     case USFM_ERR_NO_ALLOCATOR: return "no allocator (USFM_NO_LIBC)";
+    case USFM_ERR_UNSUPPORTED_ENCODING: return "input is UTF-16 or UTF-32, not UTF-8";
     default: return "unknown error";
     }
 }
@@ -1183,7 +1295,8 @@ static const uint8_t usfm__diag_severity[USFM_DIAGNOSTIC_CODE_COUNT] = {
     USFM_SEVERITY_WARNING,              /* UNSUPPORTED_VERSION */
     USFM_SEVERITY_INFO,                 /* DUPLICATE_STYLE */
     USFM_SEVERITY_WARNING,              /* IMPLIED_PARAGRAPH */
-    USFM_SEVERITY_ERROR                 /* TOO_DEEP */
+    USFM_SEVERITY_ERROR,                /* TOO_DEEP */
+    USFM_SEVERITY_ERROR                 /* INVALID_UTF8 */
 };
 
 static const char *const usfm__diag_message[USFM_DIAGNOSTIC_CODE_COUNT] = {
@@ -1205,7 +1318,8 @@ static const char *const usfm__diag_message[USFM_DIAGNOSTIC_CODE_COUNT] = {
     "unsupported USFM version",
     "style defined more than once",
     "implied paragraph",
-    "nesting deeper than USFM_STACK_DEPTH"
+    "nesting deeper than USFM_STACK_DEPTH",
+    "invalid UTF-8"
 };
 
 USFM_API uint8_t USFM_DiagnosticCode_GetSeverity(uint16_t code)
@@ -1317,6 +1431,16 @@ typedef struct USFM_Scanner {
     uint8_t     pipe_is_attr;           /* set by the parser before each call */
     uint16_t    reserved;
 } USFM_Scanner;
+
+/* Does the input start with a UTF-16 (FF FE, FE FF) or UTF-32
+ * (FF FE 00 00, 00 00 FE FF) byte-order mark? */
+static int usfm__wide_bom(const char *input, uint32_t length)
+{
+    const uint8_t *u = (const uint8_t *)input;
+    if (length < 2) return 0;
+    if ((u[0] == 0xFFu && u[1] == 0xFEu) || (u[0] == 0xFEu && u[1] == 0xFFu)) return 1;
+    return length >= 4 && u[0] == 0 && u[1] == 0 && u[2] == 0xFEu && u[3] == 0xFFu;
+}
 
 static void usfm__scan_init(USFM_Scanner *s, const char *input, uint32_t length)
 {
@@ -1600,7 +1724,9 @@ typedef struct USFM_Parser {
     uint8_t          version_auto;      /* config said AUTO */
     uint8_t          chapter_open;      /* a \c is open: set by \c, cleared
                                            by \id and \periph */
-    uint8_t          reserved[3];
+    uint8_t          check_utf8;        /* validate TEXT, ARGUMENT and
+                                           ATTRIBUTES runs */
+    uint8_t          reserved[2];
     uint32_t         depth;
     uint32_t         last_end;          /* end of the last token placed */
     USFM_CloserTable closers[2];        /* [in_note]: see usfm__closer_ahead */
@@ -1648,6 +1774,120 @@ static uint8_t usfm__text_flags(const char *in, USFM_Span s)
     return flags;
 }
 
+/* Are s[0, n) valid UTF-8? 8 bytes at a time: pure-ASCII words are
+ * skipped, others go through the DFA without branching. */
+static int usfm__utf8_valid(const char *s, uint32_t n)
+{
+    const uint8_t *u = (const uint8_t *)s;
+    uint32_t i = 0;
+    uint64_t st = 0;
+    while (n - i >= 8u) {               /* bounded: i grows by 8 */
+        uint64_t w;
+        memcpy(&w, u + i, 8);
+        if (st == 0 && (w & 0x8080808080808080ull) == 0) {
+            i += 8u;
+            continue;
+        }
+        st = (USFM_Utf8Dfa[u[i]] >> st) & 63u;
+        st = (USFM_Utf8Dfa[u[i + 1]] >> st) & 63u;
+        st = (USFM_Utf8Dfa[u[i + 2]] >> st) & 63u;
+        st = (USFM_Utf8Dfa[u[i + 3]] >> st) & 63u;
+        st = (USFM_Utf8Dfa[u[i + 4]] >> st) & 63u;
+        st = (USFM_Utf8Dfa[u[i + 5]] >> st) & 63u;
+        st = (USFM_Utf8Dfa[u[i + 6]] >> st) & 63u;
+        st = (USFM_Utf8Dfa[u[i + 7]] >> st) & 63u;
+        i += 8u;
+    }
+    while (i < n) st = (USFM_Utf8Dfa[u[i++]] >> st) & 63u;   /* bounded: i grows */
+    return st == 0;
+}
+
+/* Offset (from s) of the first invalid UTF-8 sequence in s[0, n), or n if
+ * the bytes are valid. *bad is the invalid sequence's length (1-3): from
+ * its first byte up to, not including, the first byte that cannot
+ * continue it. Valid means RFC 3629: no overlong forms, no surrogates,
+ * nothing above U+10FFFF, no sequence cut short by the end. Runs of
+ * ASCII are skipped 8 bytes at a time. Bounded: every pass advances i. */
+static uint32_t usfm__utf8_check(const char *s, uint32_t n, uint32_t *bad)
+{
+    const uint8_t *u = (const uint8_t *)s;
+    uint32_t i = 0;
+    *bad = 0;
+    while (i < n) { /* bounded: each pass advances i */
+        uint8_t b, lo = 0x80u, hi = 0xBFu;
+        uint32_t need, k;
+        if (n - i >= 8u) {
+            uint64_t w;
+            memcpy(&w, u + i, 8);
+            if ((w & 0x8080808080808080ull) == 0) {
+                i += 8u;
+                continue;
+            }
+        }
+        b = u[i];
+        if (b < 0x80u) {
+            i++;
+            continue;
+        }
+        if (b >= 0xC2u && b <= 0xDFu) need = 1;
+        else if (b == 0xE0u) { need = 2; lo = 0xA0u; }
+        else if (b >= 0xE1u && b <= 0xECu) need = 2;
+        else if (b == 0xEDu) { need = 2; hi = 0x9Fu; }
+        else if (b >= 0xEEu && b <= 0xEFu) need = 2;
+        else if (b == 0xF0u) { need = 3; lo = 0x90u; }
+        else if (b >= 0xF1u && b <= 0xF3u) need = 3;
+        else if (b == 0xF4u) { need = 3; hi = 0x8Fu; }
+        else {
+            *bad = 1;
+            return i;
+        }
+        for (k = 1; k <= need; k++) {   /* bounded: need <= 3 */
+            uint8_t c;
+            if (i + k >= n) {
+                *bad = k;
+                return i;
+            }
+            c = u[i + k];
+            if (k == 1 ? (c < lo || c > hi) : (c < 0x80u || c > 0xBFu)) {
+                *bad = k;
+                return i;
+            }
+        }
+        i += need + 1u;
+    }
+    return n;
+}
+
+static void usfm__diag(USFM_Parser *p, uint16_t code, USFM_Span span, USFM_Marker marker);
+
+/* Keeps a rarely-needed slow path out of the hot token loop. */
+#if defined(__GNUC__) || defined(__clang__)
+#  define USFM__NOINLINE __attribute__((noinline))
+#elif defined(_MSC_VER)
+#  define USFM__NOINLINE __declspec(noinline)
+#else
+#  define USFM__NOINLINE
+#endif
+
+/* Validates a TEXT, ARGUMENT or ATTRIBUTES token just scanned: on
+ * invalid bytes, sets USFM_TF_INVALID_UTF8 on the token and reports one
+ * diagnostic for the run, spanning its first invalid sequence. Not inlined
+ * on purpose: measured, inlining it slowed tag-dense parsing ~5% even with
+ * validation off. */
+USFM__NOINLINE static void usfm__check_utf8(USFM_Parser *p, USFM_ScanToken *t)
+{
+    uint32_t at, bad;
+    USFM_Marker context = USFM_M_NONE;
+    if (t->tok.kind != USFM_TOK_TEXT && t->tok.kind != USFM_TOK_ARGUMENT &&
+        t->tok.kind != USFM_TOK_ATTRIBUTES) return;
+    if (usfm__utf8_valid(p->ast->input + t->tok.span.offset, t->tok.span.length)) return;
+    at = usfm__utf8_check(p->ast->input + t->tok.span.offset, t->tok.span.length, &bad);
+    USFM_ASSERT(at < t->tok.span.length && bad >= 1 && bad <= 3);
+    t->tok.level_flags |= USFM_TF_INVALID_UTF8;
+    if (p->depth > 0) context = p->ast->nodes[p->stack[p->depth - 1].node].marker;
+    usfm__diag(p, USFM_DIAGNOSTIC_INVALID_UTF8, usfm__span(t->tok.span.offset + at, bad), context);
+}
+
 static int usfm__next(USFM_Parser *p, USFM_ScanToken *t)
 {
     uint8_t top;
@@ -1659,7 +1899,9 @@ static int usfm__next(USFM_Parser *p, USFM_ScanToken *t)
     top = usfm__top_kind(p);
     p->scan.pipe_is_attr = (uint8_t)(top == USFM_AST_CHAR || top == USFM_AST_MILESTONE ||
                                      top == USFM_AST_FIGURE || top == USFM_AST_PERIPHERAL);
-    return usfm__scan_next(&p->scan, t);
+    if (!usfm__scan_next(&p->scan, t)) return 0;
+    if (p->check_utf8) usfm__check_utf8(p, t);
+    return 1;
 }
 
 static void usfm__push_back(USFM_Parser *p, const USFM_ScanToken *t)
@@ -1829,7 +2071,9 @@ static void usfm__trim_last_text(USFM_Parser *p)
     if (n->span.length == 0) {
         ast->node_count--;
     } else if (n->level_flags & USFM_TF_HAS_LOOSE_WS) {
-        n->level_flags = usfm__text_flags(ast->input, n->span);
+        /* Only ASCII whitespace was removed, so validity is unchanged. */
+        n->level_flags = (uint8_t)(usfm__text_flags(ast->input, n->span) |
+                                   (n->level_flags & USFM_TF_INVALID_UTF8));
     }
 }
 
@@ -1852,7 +2096,8 @@ static int usfm__take_argument(USFM_Parser *p, USFM_Span *arg, uint32_t missing_
     USFM_ScanToken t;
     if (usfm__next(p, &t)) {
         if (t.tok.kind == USFM_TOK_ARGUMENT) {
-            usfm__append(p, USFM_AST_ARGUMENT, t.tok.span, USFM_M_NONE, 0);
+            usfm__append(p, USFM_AST_ARGUMENT, t.tok.span, USFM_M_NONE,
+                         (uint8_t)(t.tok.level_flags & USFM_TF_INVALID_UTF8));
             *arg = t.tok.span;
             return 1;
         }
@@ -2042,9 +2287,10 @@ static void usfm__on_text(USFM_Parser *p, const USFM_ScanToken *t)
     /* An unclaimed ARGUMENT or stray ATTRIBUTES token has no text flags
      * from the scanner; compute them (rare). */
     usfm__append(p, USFM_AST_TEXT, t->tok.span, USFM_M_NONE,
-                 t->tok.kind == USFM_TOK_TEXT
-                     ? (uint8_t)(t->tok.level_flags & USFM_TEXT_FLAGS_COOK)
-                     : usfm__text_flags(p->ast->input, t->tok.span));
+                 (uint8_t)((t->tok.kind == USFM_TOK_TEXT
+                                ? (t->tok.level_flags & USFM_TEXT_FLAGS_COOK)
+                                : usfm__text_flags(p->ast->input, t->tok.span)) |
+                           (t->tok.level_flags & USFM_TF_INVALID_UTF8)));
 }
 
 static void usfm__on_optbreak(USFM_Parser *p, const USFM_ScanToken *t)
@@ -2386,7 +2632,8 @@ static void usfm__on_attributes(USFM_Parser *p, const USFM_ScanToken *t)
     uint8_t k = usfm__top_kind(p);
     if (k == USFM_AST_CHAR || k == USFM_AST_MILESTONE || k == USFM_AST_FIGURE ||
         k == USFM_AST_PERIPHERAL) {
-        usfm__append(p, USFM_AST_ATTRIBUTES, t->tok.span, USFM_M_NONE, 0);
+        usfm__append(p, USFM_AST_ATTRIBUTES, t->tok.span, USFM_M_NONE,
+                     (uint8_t)(t->tok.level_flags & USFM_TF_INVALID_UTF8));
     } else {
         usfm__on_text(p, t);
     }
@@ -2656,6 +2903,10 @@ USFM_API USFM_Ast *USFM_Ast_ParseOpts(const char *input, uint32_t input_length,
         usfm__set_err(err, USFM_ERR_INPUT_TOO_LARGE, 0);
         return NULL;
     }
+    if (usfm__wide_bom(text, input_length)) {
+        usfm__set_err(err, USFM_ERR_UNSUPPORTED_ENCODING, 0);
+        return NULL;
+    }
     ast = (USFM_Ast *)usfm__alloc(alc, sizeof(USFM_Ast));
     if (ast == NULL) {
         usfm__set_err(err, USFM_ERR_NOMEM, 0);
@@ -2700,6 +2951,7 @@ USFM_API USFM_Ast *USFM_Ast_ParseOpts(const char *input, uint32_t input_length,
     memset(&p, 0, sizeof p);
     p.ast = ast;
     p.version_auto = version == USFM_VERSION_AUTO;
+    p.check_utf8 = (flags & USFM_PARSE_NO_UTF8_CHECK) == 0;
     p.version = p.version_auto ? (uint8_t)USFM_VERSION_3_1 : version;
     usfm__scan_init(&p.scan, text, input_length);
     usfm__open(&p, USFM_AST_BOOK, usfm__span(0, input_length), USFM_M_NONE, 0, 0);
