@@ -2557,6 +2557,38 @@ struct USFM_Ast {
     char               book_code[4];        /* NUL-terminated */
 };
 
+/* Node storage, seen through a view. Every read and write of node
+ * fields inside the library goes through a view and the USFM__N_*
+ * macros, so the storage layout (one array of structs today) can change
+ * in one place.
+ *
+ * Take a view at the top of a function with usfm__node_view(ast) and
+ * use it until the next usfm__append, which may move the storage. The
+ * view is a local copy of the storage pointer(s): the compiler keeps it
+ * in a register, where `ast->nodes` would be reloaded after every byte
+ * store (a uint8_t store may alias any memory, including `ast`). */
+typedef struct USFM__NodeView {
+    USFM_Node *nodes;
+} USFM__NodeView;
+
+static USFM__NodeView usfm__node_view(const USFM_Ast *ast)
+{
+    USFM__NodeView v;
+    v.nodes = ast->nodes;
+    return v;
+}
+
+/* Node fields, by index, through view v. Each is an lvalue: read it,
+ * or assign to it. */
+#define USFM__N_KIND(v, i)     ((v).nodes[(i)].kind)
+#define USFM__N_MARKER(v, i)   ((v).nodes[(i)].marker)
+#define USFM__N_FLAGS(v, i)    ((v).nodes[(i)].level_flags)
+#define USFM__N_END(v, i)      ((v).nodes[(i)].end)
+#define USFM__N_PARENT(v, i)   ((v).nodes[(i)].parent)
+#define USFM__N_SPAN(v, i)     ((v).nodes[(i)].span)
+#define USFM__N_SPAN_OFF(v, i) ((v).nodes[(i)].span.offset)
+#define USFM__N_SPAN_LEN(v, i) ((v).nodes[(i)].span.length)
+
 USFM_API void USFM_Ast_Free(USFM_Ast *ast)
 {
     USFM_Alc alc;
@@ -3191,7 +3223,7 @@ USFM__NOINLINE static uint8_t usfm__check_utf8(USFM_Parser *p, uint8_t kind, USF
     if (usfm__utf8_valid(p->ast->input + span.offset, span.length)) return 0;
     at = usfm__utf8_check(p->ast->input + span.offset, span.length, &bad);
     USFM_ASSERT(at < span.length && bad >= 1 && bad <= 3);
-    if (p->depth > 0) context = p->ast->nodes[p->stack[p->depth - 1].node].marker;
+    if (p->depth > 0) context = USFM__N_MARKER(usfm__node_view(p->ast), p->stack[p->depth - 1].node);
     usfm__diag(p, USFM_DIAGNOSTIC_INVALID_UTF8, usfm__span(span.offset + at, bad), context);
     return USFM_TF_INVALID_UTF8;
 }
@@ -3246,7 +3278,7 @@ USFM__INLINE uint32_t usfm__append(USFM_Parser *p, uint8_t kind, USFM_Span span,
                              USFM_Marker marker, uint8_t level_flags)
 {
     USFM_Ast *ast = p->ast;
-    USFM_Node *n;
+    USFM__NodeView v;
     uint32_t index, span_end;
     if (p->failed) return USFM_NIL;
     if (ast->node_count == ast->node_capacity) {
@@ -3259,13 +3291,13 @@ USFM__INLINE uint32_t usfm__append(USFM_Parser *p, uint8_t kind, USFM_Span span,
         ast->nodes = (USFM_Node *)grown;
     }
     index = ast->node_count++;
-    n = &ast->nodes[index];
-    n->parent = p->depth > 0 ? p->stack[p->depth - 1].node : USFM_NIL;
-    n->end = index + 1;
-    n->span = span;
-    n->marker = marker;
-    n->kind = kind;
-    n->level_flags = level_flags;
+    v = usfm__node_view(ast);           /* after any growth */
+    USFM__N_PARENT(v, index) = p->depth > 0 ? p->stack[p->depth - 1].node : USFM_NIL;
+    USFM__N_END(v, index) = index + 1;
+    USFM__N_SPAN(v, index) = span;
+    USFM__N_MARKER(v, index) = marker;
+    USFM__N_KIND(v, index) = kind;
+    USFM__N_FLAGS(v, index) = level_flags;
     span_end = span.offset + span.length;
     if (span_end > p->last_end) p->last_end = span_end;
     return index;
@@ -3308,14 +3340,13 @@ static uint32_t usfm__open_tok(USFM_Parser *p, uint8_t kind, const USFM_ScanToke
  * (or to an end marker the caller just accounted for in last_end). */
 static void usfm__close_top(USFM_Parser *p)
 {
-    USFM_Frame *f;
-    USFM_Node *n;
+    USFM__NodeView v = usfm__node_view(p->ast);
+    uint32_t node;
     USFM_ASSERT(p->depth > 1);
-    f = &p->stack[--p->depth];
-    n = &p->ast->nodes[f->node];
-    n->end = p->ast->node_count;
-    if (p->last_end > n->span.offset + n->span.length) {
-        n->span.length = p->last_end - n->span.offset;
+    node = p->stack[--p->depth].node;
+    USFM__N_END(v, node) = p->ast->node_count;
+    if (p->last_end > USFM__N_SPAN_OFF(v, node) + USFM__N_SPAN_LEN(v, node)) {
+        USFM__N_SPAN_LEN(v, node) = p->last_end - USFM__N_SPAN_OFF(v, node);
     }
 }
 
@@ -3324,11 +3355,14 @@ static void usfm__close_top(USFM_Parser *p)
 static void usfm__close_implicit(USFM_Parser *p)
 {
     const USFM_Frame *f = &p->stack[p->depth - 1];
-    const USFM_Node *n = &p->ast->nodes[f->node];
     int report = f->kind == USFM_AST_NOTE || f->kind == USFM_AST_FIGURE ||
                  (f->kind == USFM_AST_CHAR && !(f->flags & USFM_FRAME_NOTE_PART) &&
                   p->version >= USFM_VERSION_3_1);
-    if (report) usfm__diag(p, USFM_DIAGNOSTIC_UNCLOSED_MARKER, n->span, n->marker);
+    if (report) {
+        USFM__NodeView v = usfm__node_view(p->ast);
+        usfm__diag(p, USFM_DIAGNOSTIC_UNCLOSED_MARKER, USFM__N_SPAN(v, f->node),
+                   USFM__N_MARKER(v, f->node));
+    }
     usfm__close_top(p);
 }
 
@@ -3367,29 +3401,31 @@ static uint32_t usfm__find_kind(const USFM_Parser *p, uint8_t kind)
 static void usfm__trim_last_text(USFM_Parser *p)
 {
     USFM_Ast *ast = p->ast;
-    USFM_Node *n;
+    USFM__NodeView v = usfm__node_view(ast);
+    uint32_t last;
     if (ast->node_count == 0) return;
-    n = &ast->nodes[ast->node_count - 1];
-    if (n->kind != USFM_AST_TEXT || n->parent != p->stack[p->depth - 1].node) return;
-    while (n->span.length > 0) {
-        char c = ast->input[n->span.offset + n->span.length - 1];
+    last = ast->node_count - 1;
+    if (USFM__N_KIND(v, last) != USFM_AST_TEXT ||
+        USFM__N_PARENT(v, last) != p->stack[p->depth - 1].node) return;
+    while (USFM__N_SPAN_LEN(v, last) > 0) {
+        char c = ast->input[USFM__N_SPAN_OFF(v, last) + USFM__N_SPAN_LEN(v, last) - 1];
         if (c != ' ' && c != '\t' && c != '\r' && c != '\n') break;
-        n->span.length--;
+        USFM__N_SPAN_LEN(v, last)--;
     }
-    if (n->span.length == 0) {
+    if (USFM__N_SPAN_LEN(v, last) == 0) {
         ast->node_count--;
-    } else if (n->level_flags & USFM_TF_HAS_LOOSE_WS) {
+    } else if (USFM__N_FLAGS(v, last) & USFM_TF_HAS_LOOSE_WS) {
         /* Only the CR/LF/TAB flag can change: trimmed bytes are ASCII
          * blanks, so validity (USFM_TF_INVALID_UTF8) is unchanged too.
          * For a node straight from a TEXT token the scanner recorded its
          * first CR/LF/TAB, so this is O(1); otherwise rescan (rare). */
-        if (ast->node_count - 1 == p->text_node && n->span.offset == p->text_offset) {
-            if (p->text_first_loose >= n->span.offset + n->span.length) {
-                n->level_flags &= (uint8_t)~USFM_TF_HAS_LOOSE_WS;
+        if (last == p->text_node && USFM__N_SPAN_OFF(v, last) == p->text_offset) {
+            if (p->text_first_loose >= USFM__N_SPAN_OFF(v, last) + USFM__N_SPAN_LEN(v, last)) {
+                USFM__N_FLAGS(v, last) &= (uint8_t)~USFM_TF_HAS_LOOSE_WS;
             }
         } else {
-            n->level_flags = (uint8_t)(usfm__text_flags(ast->input, n->span) |
-                                       (n->level_flags & USFM_TF_INVALID_UTF8));
+            USFM__N_FLAGS(v, last) = (uint8_t)(usfm__text_flags(ast->input, USFM__N_SPAN(v, last)) |
+                                                 (USFM__N_FLAGS(v, last) & USFM_TF_INVALID_UTF8));
         }
     }
 }
@@ -3699,7 +3735,7 @@ static void usfm__on_verse(USFM_Parser *p, const USFM_ScanToken *t)
     k = usfm__top_kind(p);
     if (p->depth > 1 &&
         (k == USFM_AST_HEADER ||
-         (k == USFM_AST_PARA && (ast->nodes[p->stack[p->depth - 1].node].level_flags & USFM_NF_HEADING)))) {
+         (k == USFM_AST_PARA && (USFM__N_FLAGS(usfm__node_view(ast), p->stack[p->depth - 1].node) & USFM_NF_HEADING)))) {
         usfm__close_implicit(p);
     }
     usfm__ensure_inline(p, t->tok.span.offset);
@@ -3727,7 +3763,7 @@ static void usfm__node_name(const USFM_Parser *p, uint32_t node, uint32_t *offse
 {
     const char *in = p->ast->input;
     uint32_t len = p->ast->input_length;
-    uint32_t i = p->ast->nodes[node].span.offset + 1, start;
+    uint32_t i = USFM__N_SPAN_OFF(usfm__node_view(p->ast), node) + 1, start;
     if (i < len && in[i] == '+') i++;
     start = i;
     while (i < len && (USFM_ByteClass[(uint8_t)in[i]] & USFM_BC_NAME)) i++;
@@ -3750,10 +3786,10 @@ static int usfm__closer_matches(const USFM_Parser *p, const USFM_ScanToken *clos
 static int usfm__frame_matches(const USFM_Parser *p, const USFM_Frame *f,
                                const USFM_ScanToken *closer)
 {
-    const USFM_Node *n = &p->ast->nodes[f->node];
+    USFM_Marker marker = USFM__N_MARKER(usfm__node_view(p->ast), f->node);
     uint32_t offset = 0, length = 0;
-    if (n->marker == USFM_M_UNKNOWN) usfm__node_name(p, f->node, &offset, &length);
-    return usfm__closer_matches(p, closer, n->marker, offset, length);
+    if (marker == USFM_M_UNKNOWN) usfm__node_name(p, f->node, &offset, &length);
+    return usfm__closer_matches(p, closer, marker, offset, length);
 }
 
 /* 32-bit FNV-1a of an unknown marker's name bytes. */
@@ -4047,11 +4083,12 @@ static void usfm__on_char(USFM_Parser *p, const USFM_ScanToken *t)
     if (!(t->tok.level_flags & USFM_TF_NESTED)) {
         while (p->depth > 1) {
             const USFM_Frame *top = &p->stack[p->depth - 1];
-            const USFM_Node *outer = &p->ast->nodes[top->node];
+            USFM_Marker outer;
             uint32_t offset = 0, length = 0;
             if (top->kind != USFM_AST_CHAR || (top->flags & USFM_FRAME_NOTE_PART)) break;
-            if (outer->marker == USFM_M_UNKNOWN) usfm__node_name(p, top->node, &offset, &length);
-            if (usfm__closer_ahead(p, outer->marker, offset, length)) break;
+            outer = USFM__N_MARKER(usfm__node_view(p->ast), top->node);
+            if (outer == USFM_M_UNKNOWN) usfm__node_name(p, top->node, &offset, &length);
+            if (usfm__closer_ahead(p, outer, offset, length)) break;
             usfm__close_implicit(p);
         }
     }
@@ -4104,7 +4141,7 @@ static void usfm__on_close(USFM_Parser *p, const USFM_ScanToken *t)
     uint32_t d, end = usfm__tok_end(t);
     if (t->u.name_length == 0) {          /* "\*" ends a milestone */
         if (usfm__top_kind(p) == USFM_AST_MILESTONE) {
-            p->ast->nodes[p->stack[p->depth - 1].node].level_flags |= USFM_TF_SELF_CLOSED;
+            USFM__N_FLAGS(usfm__node_view(p->ast), p->stack[p->depth - 1].node) |= USFM_TF_SELF_CLOSED;
             if (end > p->last_end) p->last_end = end;
             usfm__close_top(p);
         } else {
@@ -4172,9 +4209,10 @@ static void usfm__on_sidebar(USFM_Parser *p, const USFM_ScanToken *t)
     usfm__trim_last_text(p);
     if (open != 0) {
         /* Sidebars can't nest: the open one was never closed by \esbe. */
-        const USFM_Node *n = &p->ast->nodes[p->stack[open - 1].node];
+        USFM__NodeView v = usfm__node_view(p->ast);
+        uint32_t node = p->stack[open - 1].node;
         usfm__close_to_depth(p, open);
-        usfm__diag(p, USFM_DIAGNOSTIC_UNCLOSED_MARKER, n->span, n->marker);
+        usfm__diag(p, USFM_DIAGNOSTIC_UNCLOSED_MARKER, USFM__N_SPAN(v, node), USFM__N_MARKER(v, node));
         usfm__close_top(p);
     }
     usfm__close_to_block(p, 0);
@@ -4302,7 +4340,7 @@ static void usfm__finish(USFM_Parser *p)
     USFM_Ast *ast = p->ast;
     usfm__trim_last_text(p);
     while (p->depth > 1) usfm__close_implicit(p);
-    ast->nodes[0].end = ast->node_count;
+    USFM__N_END(usfm__node_view(ast), 0) = ast->node_count;
     if (ast->chapter_count > 0 && ast->chapters[ast->chapter_count - 1].end_node == USFM_NIL) {
         ast->chapters[ast->chapter_count - 1].end_node = ast->node_count;
     }
@@ -4625,42 +4663,44 @@ USFM_API void USFM_VerseIter_Init(USFM_VerseIter *it, const USFM_Ast *ast,
     it->position = 0;
     it->end = 0;
     if (ast == NULL || entry == NULL || entry->node >= ast->node_count) return;
-    it->position = ast->nodes[entry->node].end;   /* skip VERSE + ARGUMENT */
+    it->position = USFM__N_END(usfm__node_view(ast), entry->node);   /* skip VERSE + ARGUMENT */
     it->end = entry->end_node <= ast->node_count ? entry->end_node : ast->node_count;
 }
 
 static void usfm__verse_item(const USFM_Ast *ast, uint32_t node, uint8_t kind,
                              USFM_VerseItem *item)
 {
-    const USFM_Node *nodes = ast->nodes;
-    uint32_t a = nodes[node].parent, steps;
+    USFM__NodeView v = usfm__node_view(ast);
+    uint32_t a = USFM__N_PARENT(v, node), steps;
     memset(item, 0, sizeof *item);
     item->kind = kind;
     item->node = node;
     item->para = kind == USFM_VITEM_PARA_BREAK ? node : USFM_NIL;
     item->style = USFM_NIL;
     item->text = (kind == USFM_VITEM_TEXT || kind == USFM_VITEM_OPTBREAK)
-                     ? nodes[node].span : usfm__span(nodes[node].span.offset, 0);
+                     ? USFM__N_SPAN(v, node) : usfm__span(USFM__N_SPAN_OFF(v, node), 0);
     /* Bounded: a node has at most USFM_STACK_DEPTH ancestors. */
     for (steps = 0; a != USFM_NIL && steps <= USFM_STACK_DEPTH; steps++) {
-        uint8_t k = nodes[a].kind;
+        uint8_t k = USFM__N_KIND(v, a);
         if (k == USFM_AST_CHAR && item->style == USFM_NIL) item->style = a;
         if (k == USFM_AST_NOTE) item->in_note = 1;
         if (k == USFM_AST_PARA && item->para == USFM_NIL) item->para = a;
-        a = nodes[a].parent;
+        a = USFM__N_PARENT(v, a);
     }
 }
 
 USFM_API int USFM_VerseIter_Next(USFM_VerseIter *it, USFM_VerseItem *item)
 {
     const USFM_Ast *ast = it->ast;
+    USFM__NodeView v;
     if (ast == NULL) return 0;
+    v = usfm__node_view(ast);
     /* Bounded: position strictly increases and never passes end. */
     while (it->position < it->end) {
         uint32_t i = it->position;
-        const USFM_Node *n = &ast->nodes[i];
-        uint32_t skip_to = n->end < it->end ? n->end : it->end;
-        switch (n->kind) {
+        uint32_t end = USFM__N_END(v, i);
+        uint32_t skip_to = end < it->end ? end : it->end;
+        switch (USFM__N_KIND(v, i)) {
         case USFM_AST_TEXT:
             it->position = i + 1;
             usfm__verse_item(ast, i, USFM_VITEM_TEXT, item);
@@ -4677,7 +4717,7 @@ USFM_API int USFM_VerseIter_Next(USFM_VerseIter *it, USFM_VerseItem *item)
             }
             break;
         case USFM_AST_PARA:
-            if ((n->level_flags & USFM_NF_HEADING) && !(it->flags & USFM_VI_INCLUDE_HEADINGS)) {
+            if ((USFM__N_FLAGS(v, i) & USFM_NF_HEADING) && !(it->flags & USFM_VI_INCLUDE_HEADINGS)) {
                 it->position = skip_to;
                 break;
             }
