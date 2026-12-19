@@ -29,11 +29,9 @@ static void test_find_chapter_and_verse(void)
     USFM_Ast *ast = parse_with_version(iter_doc, USFM_VERSION_AUTO);
     USFM_ChapterEntry chapter;
     USFM_VerseEntry verse;
-    uint32_t count;
-    const USFM_Node *nodes = USFM_Ast_GetNodes(ast, &count);
     CHECK(USFM_Ast_FindChapter(ast, 2, &chapter) != USFM_NIL);
     CHECK_EQ(chapter.number, 2);
-    CHECK_EQ(nodes[chapter.node].kind, USFM_AST_CHAPTER);
+    CHECK_EQ(USFM_Ast_GetNode(ast, chapter.node).kind, USFM_AST_CHAPTER);
     CHECK_EQ(USFM_Ast_FindChapter(ast, 3, &chapter), USFM_NIL);
     CHECK(USFM_Ast_FindVerse(ast, 1, 2, &verse) != USFM_NIL);
     CHECK_EQ(verse.ref.verse_first, 2);
@@ -91,8 +89,7 @@ static void test_verse_iterator_items(void)
     USFM_VerseEntry entry;
     USFM_VerseIter it;
     USFM_VerseItem item;
-    uint32_t count, texts = 0, notes = 0, breaks = 0;
-    const USFM_Node *nodes = USFM_Ast_GetNodes(ast, &count);
+    uint32_t texts = 0, notes = 0, breaks = 0;
     USFM_Ast_FindVerse(ast, 1, 2, &entry);
     USFM_VerseIter_Init(&it, ast, &entry,
                         USFM_VI_REPORT_NOTES | USFM_VI_REPORT_BREAKS | USFM_VI_INCLUDE_NOTES);
@@ -100,14 +97,14 @@ static void test_verse_iterator_items(void)
         if (item.kind == USFM_VITEM_TEXT) {
             texts++;
             CHECK(item.para != USFM_NIL);
-            CHECK_EQ(nodes[item.para].kind, USFM_AST_PARA);
+            CHECK_EQ(USFM_Ast_GetNode(ast, item.para).kind, USFM_AST_PARA);
             if (item.in_note) {
                 CHECK(item.style != USFM_NIL);
-                CHECK_EQ(nodes[item.style].marker, USFM_M_FT);
+                CHECK_EQ(USFM_Ast_GetNode(ast, item.style).marker, USFM_M_FT);
             }
         } else if (item.kind == USFM_VITEM_NOTE) {
             notes++;
-            CHECK_EQ(nodes[item.node].kind, USFM_AST_NOTE);
+            CHECK_EQ(USFM_Ast_GetNode(ast, item.node).kind, USFM_AST_NOTE);
         } else if (item.kind == USFM_VITEM_PARA_BREAK) {
             breaks++;
         }
@@ -176,10 +173,9 @@ static void test_last_verse_ends_at_periph(void)
     char text[256];
     uint32_t count;
     const USFM_ChapterEntry *chapters = USFM_Ast_GetChapters(ast, &count);
-    const USFM_Node *nodes = USFM_Ast_GetNodes(ast, &count);
     verse_text(ast, 1, 1, 0, text, sizeof text);
     CHECK_STR(text, "a");
-    CHECK_EQ(nodes[chapters[0].end_node].kind, USFM_AST_PERIPHERAL);
+    CHECK_EQ(USFM_Ast_GetNode(ast, chapters[0].end_node).kind, USFM_AST_PERIPHERAL);
     CHECK_EQ(check_ast(ast), 0);
     USFM_Ast_Free(ast);
 }
@@ -223,6 +219,83 @@ static void test_verse_after_division_is_chapterless(void)
     }
 }
 
+/* Parent, first child, next sibling and text on a small tree:
+ *     0 BOOK
+ *     1   PARA p
+ *     2     TEXT "a "
+ *     3     CHAR w
+ *     4       TEXT "b"
+ *     5     TEXT " c"
+ */
+static void test_node_structure(void)
+{
+    static const char doc[] = "\\p a \\w b\\w* c";
+    USFM_Ast *ast = parse_with_version(doc, USFM_VERSION_AUTO);
+    uint32_t count = USFM_Ast_GetNodeCount(ast), length = 7;
+    const char *text;
+    CHECK_EQ(count, 6);
+    if (count != 6) { USFM_Ast_Free(ast); return; }
+    CHECK_EQ(USFM_Ast_GetNodeKind(ast, 3), USFM_AST_CHAR);
+    CHECK_EQ(USFM_Node_GetParent(ast, 0), USFM_NIL);
+    CHECK_EQ(USFM_Node_GetParent(ast, 4), 3);
+    CHECK_EQ(USFM_Node_GetParent(ast, 5), 1);
+    CHECK_EQ(USFM_Node_GetFirstChild(ast, 0), 1);
+    CHECK_EQ(USFM_Node_GetFirstChild(ast, 3), 4);
+    CHECK_EQ(USFM_Node_GetFirstChild(ast, 2), USFM_NIL);
+    CHECK_EQ(USFM_Node_GetNextSibling(ast, 0), USFM_NIL);
+    CHECK_EQ(USFM_Node_GetNextSibling(ast, 1), USFM_NIL);
+    CHECK_EQ(USFM_Node_GetNextSibling(ast, 2), 3);
+    CHECK_EQ(USFM_Node_GetNextSibling(ast, 3), 5);
+    CHECK_EQ(USFM_Node_GetNextSibling(ast, 4), USFM_NIL);
+    CHECK_EQ(USFM_Node_GetNextSibling(ast, 5), USFM_NIL);
+    text = USFM_Node_GetText(ast, 3, &length);
+    CHECK(text != NULL && length == 7 && memcmp(text, "\\w b\\w*", 7) == 0);
+    /* Out of range. */
+    CHECK_EQ(USFM_Ast_GetNode(ast, count).kind, 0);
+    CHECK_EQ(USFM_Ast_GetNodeSpan(ast, count).length, 0);
+    CHECK_EQ(USFM_Node_GetParent(ast, count), USFM_NIL);
+    CHECK_EQ(USFM_Node_GetFirstChild(ast, count), USFM_NIL);
+    CHECK_EQ(USFM_Node_GetNextSibling(ast, count), USFM_NIL);
+    CHECK(USFM_Node_GetText(ast, count, &length) == NULL);
+    CHECK_EQ(length, 0);
+    CHECK_EQ(check_ast(ast), 0);
+    USFM_Ast_Free(ast);
+}
+
+/* Spans nested to the depth limit after a verse: every TEXT item still
+ * reports its innermost span and its paragraph, so the iterator's
+ * stack holds the deepest nesting the parser builds. */
+static void test_verse_iterator_deep_nesting(void)
+{
+    char doc[16 + 62 * 6];
+    size_t len = 0;
+    uint32_t i, texts = 0, wrong = 0;
+    USFM_Ast *ast;
+    USFM_VerseEntry entry;
+    USFM_VerseIter it;
+    USFM_VerseItem item;
+    memcpy(doc, "\\c 1\n\\p \\v 1 ", 13);
+    len = 13;
+    for (i = 0; i < 62; i++) {          /* BOOK + PARA + 62 spans = 64 */
+        memcpy(doc + len, "\\+w x", 5);
+        len += 5;
+    }
+    doc[len] = '\0';
+    ast = parse_with_version(doc, USFM_VERSION_AUTO);
+    CHECK(ast != NULL && USFM_Ast_FindVerse(ast, 1, 1, &entry) != USFM_NIL);
+    if (ast == NULL) return;
+    USFM_VerseIter_Init(&it, ast, &entry, 0);
+    while (USFM_VerseIter_Next(&it, &item)) {
+        texts++;
+        wrong += item.para != USFM_Node_GetParent(ast, entry.node);
+        wrong += item.style != USFM_Node_GetParent(ast, item.node);
+        wrong += USFM_Ast_GetNodeKind(ast, item.style) != USFM_AST_CHAR;
+    }
+    CHECK_EQ(texts, 62);
+    CHECK_EQ(wrong, 0);
+    USFM_Ast_Free(ast);
+}
+
 /* The NULL rules documented in usfm.h. */
 static void test_null_ast_is_accepted(void)
 {
@@ -235,7 +308,16 @@ static void test_null_ast_is_accepted(void)
     uint32_t count = 7;
     CHECK(USFM_Ast_GetInput(NULL, &count) == NULL);
     CHECK_EQ(count, 0);
-    CHECK(USFM_Ast_GetNodes(NULL, NULL) == NULL);
+    CHECK_EQ(USFM_Ast_GetNodeCount(NULL), 0);
+    CHECK_EQ(USFM_Ast_GetNode(NULL, 0).kind, 0);
+    CHECK_EQ(USFM_Ast_GetNodeKind(NULL, 0), 0);
+    CHECK_EQ(USFM_Ast_GetNodeEnd(NULL, 0), 0);
+    CHECK_EQ(USFM_Node_GetParent(NULL, 0), USFM_NIL);
+    CHECK_EQ(USFM_Node_GetFirstChild(NULL, 0), USFM_NIL);
+    CHECK_EQ(USFM_Node_GetNextSibling(NULL, 0), USFM_NIL);
+    CHECK(USFM_Node_GetText(NULL, 0, &count) == NULL);
+    CHECK_EQ(count, 0);
+    count = 7;
     CHECK(USFM_Ast_GetChapters(NULL, &count) == NULL);
     CHECK(USFM_Ast_GetVerses(NULL, &count) == NULL);
     CHECK(USFM_Ast_GetDiagnostics(NULL, &count) == NULL);
@@ -281,6 +363,8 @@ static void run_iter_tests(void)
     RUN(test_find_verse_reversed_range);
     RUN(test_last_verse_ends_at_periph);
     RUN(test_verse_after_division_is_chapterless);
+    RUN(test_node_structure);
+    RUN(test_verse_iterator_deep_nesting);
     RUN(test_null_ast_is_accepted);
     RUN(test_find_chapter_zero);
 }

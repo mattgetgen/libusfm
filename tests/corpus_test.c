@@ -29,14 +29,14 @@ typedef struct FlagMismatches {
 
 static void count_flag_mismatches(const USFM_Ast *ast, FlagMismatches *m)
 {
-    uint32_t count, input_length, i;
-    const USFM_Node *nodes = USFM_Ast_GetNodes(ast, &count);
+    uint32_t count = USFM_Ast_GetNodeCount(ast), input_length, i;
     const char *input = USFM_Ast_GetInput(ast, &input_length);
     for (i = 0; i < count; i++) {
+        USFM_Node n = USFM_Ast_GetNode(ast, i);
         uint8_t have, want;
-        if (nodes[i].kind != USFM_AST_TEXT) continue;
-        have = USFM_FLAGS(nodes[i].level_flags);
-        want = check_text_flags(input, nodes[i].span);
+        if (n.kind != USFM_AST_TEXT) continue;
+        have = USFM_FLAGS(n.level_flags);
+        want = check_text_flags(input, n.span);
         if ((have ^ want) & USFM_TF_HAS_LOOSE_WS) m->loose_ws++;
         if ((have ^ want) & USFM_TF_HAS_NBSP) m->nbsp++;
         if ((have ^ want) & USFM_TF_HAS_ESCAPE) m->escape++;
@@ -50,19 +50,18 @@ typedef struct Counts {
 /* Counts what ParatextData's CountingSink counts (see the spec). */
 static void count_ast(const USFM_Ast *ast, Counts *c)
 {
-    uint32_t count, i;
-    const USFM_Node *nodes = USFM_Ast_GetNodes(ast, &count);
+    uint32_t count = USFM_Ast_GetNodeCount(ast), i;
     c->books++;
     for (i = 0; i < count; i++) {
-        const USFM_Node *n = &nodes[i];
-        switch (n->kind) {
+        USFM_Node n = USFM_Ast_GetNode(ast, i);
+        switch (n.kind) {
         case USFM_AST_CHAPTER: c->chapters++; break;
         case USFM_AST_VERSE: c->verses++; break;
         case USFM_AST_PARA:
-            if (!(n->level_flags & USFM_NF_IMPLIED) && n->marker != USFM_M_CP) c->paragraphs++;
+            if (!(n.level_flags & USFM_NF_IMPLIED) && n.marker != USFM_M_CP) c->paragraphs++;
             break;
         case USFM_AST_HEADER:
-            if (n->marker != USFM_M_ID) c->paragraphs++;
+            if (n.marker != USFM_M_ID) c->paragraphs++;
             break;
         case USFM_AST_CHAR: c->chars++; break;
         case USFM_AST_NOTE: c->notes++; break;
@@ -130,7 +129,9 @@ static int compare_names(const void *a, const void *b)
 }
 
 /* FNV-1a over every field of the trees, tables and diagnostics (field
- * by field, so struct padding never enters the hash). */
+ * by field, so struct padding never enters the hash). A node hashes
+ * as its parent, then its USFM_Node fields: the order nodes had when
+ * they stored their parent, so the values are the same as then. */
 static uint64_t fnv(uint64_t h, uint64_t v, uint32_t bytes)
 {
     uint32_t k;
@@ -143,19 +144,19 @@ static uint64_t fnv(uint64_t h, uint64_t v, uint32_t bytes)
 
 static uint64_t checksum_ast(uint64_t h, const USFM_Ast *ast)
 {
-    uint32_t count, i;
-    const USFM_Node *nodes = USFM_Ast_GetNodes(ast, &count);
+    uint32_t count = USFM_Ast_GetNodeCount(ast), i;
     const USFM_ChapterEntry *chapters;
     const USFM_VerseEntry *verses;
     const USFM_Diagnostic *diags;
     for (i = 0; i < count; i++) {
-        h = fnv(h, nodes[i].parent, 4);
-        h = fnv(h, nodes[i].end, 4);
-        h = fnv(h, nodes[i].span.offset, 4);
-        h = fnv(h, nodes[i].span.length, 4);
-        h = fnv(h, nodes[i].marker, 2);
-        h = fnv(h, nodes[i].kind, 1);
-        h = fnv(h, nodes[i].level_flags, 1);
+        USFM_Node n = USFM_Ast_GetNode(ast, i);
+        h = fnv(h, USFM_Node_GetParent(ast, i), 4);
+        h = fnv(h, n.end, 4);
+        h = fnv(h, n.span.offset, 4);
+        h = fnv(h, n.span.length, 4);
+        h = fnv(h, n.marker, 2);
+        h = fnv(h, n.kind, 1);
+        h = fnv(h, n.level_flags, 1);
     }
     chapters = USFM_Ast_GetChapters(ast, &count);
     for (i = 0; i < count; i++) {

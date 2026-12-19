@@ -75,13 +75,13 @@ static void test_parse_trailing_whitespace(void)
 static uint8_t text_flags(const char *usfm, uint32_t n)
 {
     USFM_Ast *ast = parse_with_version(usfm, USFM_VERSION_AUTO);
-    uint32_t count, i, seen = 0;
-    const USFM_Node *nodes = USFM_Ast_GetNodes(ast, &count);
+    uint32_t count = USFM_Ast_GetNodeCount(ast), i, seen = 0;
     uint8_t flags = 0xFF;
     for (i = 0; i < count; i++) {
-        if (nodes[i].kind != USFM_AST_TEXT) continue;
+        USFM_Node node = USFM_Ast_GetNode(ast, i);
+        if (node.kind != USFM_AST_TEXT) continue;
         if (seen++ == n) {
-            flags = USFM_Node_GetFlags(&nodes[i]);
+            flags = USFM_Node_GetFlags(&node);
             break;
         }
     }
@@ -100,6 +100,36 @@ static void test_parse_trim_recomputes_loose_ws(void)
     CHECK_EQ(text_flags("\\p a\\/b\n", 0), USFM_TF_HAS_ESCAPE);
     /* Not trimmed (followed by a char marker): the flag stays. */
     CHECK_EQ(text_flags("\\p a\n\\w b\\w*", 0), USFM_TF_HAS_LOOSE_WS);
+}
+
+/* Stray end markers make no node, so several whitespace-only TEXT
+ * siblings can end a paragraph, and markers that add no node (\esbe
+ * with no sidebar open) can trim again and again with nothing appended
+ * in between. Each trim removes one whitespace-only TEXT, and the next
+ * trim must still find the TEXT before it. */
+static void test_parse_trim_chain(void)
+{
+    CHECK_TREE("\\p a \\nd* \\esbe\\esbe\\p b",
+        "BOOK\n"
+        "  PARA p\n"
+        "    TEXT \"a\"\n"
+        "  PARA p\n"
+        "    TEXT \"b\"\n");
+    CHECK_TREE("\\p a \\nd* \\nd* \\esbe\\esbe\\esbe\\p b",
+        "BOOK\n"
+        "  PARA p\n"
+        "    TEXT \"a\"\n"
+        "  PARA p\n"
+        "    TEXT \"b\"\n");
+    /* The TEXT before the removed one belongs to a closed span: it is
+     * not trimmed. */
+    CHECK_TREE("\\p \\w a \\w*\\nd* \\esbe\\esbe\\p b",
+        "BOOK\n"
+        "  PARA p\n"
+        "    CHAR w\n"
+        "      TEXT \"a \"\n"
+        "  PARA p\n"
+        "    TEXT \"b\"\n");
 }
 
 static void test_parse_headers(void)
@@ -183,24 +213,20 @@ static void test_parse_verse_ranges(void)
 static void test_parse_container_spans(void)
 {
     USFM_Ast *ast = parse_with_version("\\c 1\n\n\\p x", USFM_VERSION_AUTO);
-    uint32_t count;
-    const USFM_Node *nodes;
     CHECK(ast != NULL);
     if (ast == NULL) return;
-    nodes = USFM_Ast_GetNodes(ast, &count);
-    CHECK_EQ(nodes[1].kind, USFM_AST_CHAPTER);
-    CHECK_EQ(nodes[1].span.offset, 0);
-    CHECK_EQ(nodes[1].span.length, 4);
+    CHECK_EQ(USFM_Ast_GetNode(ast, 1).kind, USFM_AST_CHAPTER);
+    CHECK_EQ(USFM_Ast_GetNode(ast, 1).span.offset, 0);
+    CHECK_EQ(USFM_Ast_GetNode(ast, 1).span.length, 4);
     CHECK_EQ(check_ast(ast), 0);
     USFM_Ast_Free(ast);
 
     ast = parse_with_version("\\p a  \n\\p b", USFM_VERSION_AUTO);
     CHECK(ast != NULL);
     if (ast == NULL) return;
-    nodes = USFM_Ast_GetNodes(ast, &count);
-    CHECK_EQ(nodes[1].kind, USFM_AST_PARA);
-    CHECK_EQ(nodes[1].span.offset, 0);
-    CHECK(nodes[1].span.length <= 7);
+    CHECK_EQ(USFM_Ast_GetNode(ast, 1).kind, USFM_AST_PARA);
+    CHECK_EQ(USFM_Ast_GetNode(ast, 1).span.offset, 0);
+    CHECK(USFM_Ast_GetNode(ast, 1).span.length <= 7);
     CHECK_EQ(check_ast(ast), 0);
     USFM_Ast_Free(ast);
 }
@@ -256,6 +282,7 @@ static void run_parser_tests(void)
     RUN(test_parse_implied_paragraph);
     RUN(test_parse_trailing_whitespace);
     RUN(test_parse_trim_recomputes_loose_ws);
+    RUN(test_parse_trim_chain);
     RUN(test_parse_headers);
     RUN(test_parse_number_and_code_diagnostics);
     RUN(test_parse_book_code_and_tables);

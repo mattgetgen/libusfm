@@ -110,19 +110,22 @@ extern "C" {
  *     With USFM_PARSE_COPY_INPUT the AST owns a copy and the caller's
  *     buffer may be freed as soon as USFM_Ast_ParseOpts returns.
  *   - The AST owns everything it hands out. Every pointer returned by a
- *     USFM_Ast_* getter (nodes, chapters, verses, diagnostics, input,
- *     book code) is valid until USFM_Ast_Free and must not be freed by
- *     the caller. Iterators hold the AST pointer and must not be used
- *     after USFM_Ast_Free either.
+ *     USFM_Ast_* getter (chapters, verses, diagnostics, input, book
+ *     code) or by USFM_Node_GetText is valid until USFM_Ast_Free and
+ *     must not be freed by the caller. Nodes are returned by value.
+ *     Iterators hold the AST pointer and must not be used after
+ *     USFM_Ast_Free either.
  *   - Array getters may return NULL when their count is 0; always read
  *     the count before indexing.
  *   - Strings from USFM_Err.msg and USFM_DiagnosticCode_GetMessage are
  *     static and never freed.
  *
  * NULL rules
- *   - A NULL ast is accepted by every USFM_Ast_* getter, by FindChapter
- *     and FindVerse, and by every iterator Init: they report "nothing"
- *     (count 0, NULL, USFM_NIL, "" or an iterator that yields nothing).
+ *   - A NULL ast is accepted by every USFM_Ast_* getter, by the
+ *     USFM_Node_* functions that take an ast, by FindChapter and
+ *     FindVerse, and by every iterator Init: they report "nothing"
+ *     (count 0, a node of kind 0, NULL, USFM_NIL, "" or an iterator
+ *     that yields nothing).
  *     USFM_Ast_Free(NULL) is a no-op.
  *   - The `count` out-parameters of the getters, the `out` parameter of
  *     FindChapter / FindVerse, `err` and `config` may be NULL.
@@ -130,6 +133,7 @@ extern "C" {
  *     must be non-NULL. The entry passed to VerseIter_Init /
  *     ChapterVerseIter_Init may be NULL (nothing is yielded).
  *   - USFM_Node_GetLevel / GetFlags / HasFlags take a non-NULL node.
+ *   - The `length` out-parameter of USFM_Node_GetText may be NULL.
  *   - `input` may be NULL only when input_length is 0.
  * ------------------------------------------------------------------- */
 
@@ -464,11 +468,13 @@ typedef struct USFM_Token {
 /* ---------------------------------------------------------------------
  * AST (semantic, USX/USJ-shaped)
  *
- * Nodes are stored in preorder. A node's descendants are the
- * contiguous range (i, end). So:
+ * Nodes are numbered in preorder, 0 .. USFM_Ast_GetNodeCount - 1;
+ * node 0 is the BOOK root. A node's descendants are the contiguous
+ * range (i, end), where end is absolute. So:
  *     first child  = i + 1            (if i + 1 < node.end)
- *     next sibling = nodes[child].end (if < parent.end)
- *     skip subtree = node.end
+ *     next sibling = child.end        (if < parent.end)
+ *     skip subtree = i = node.end
+ * USFM_Node_GetFirstChild and USFM_Node_GetNextSibling do this for you.
  *
  * Paragraph markers are containers that close implicitly at the next
  * paragraph-level marker. Chapters and verses are milestones (as in
@@ -476,12 +482,16 @@ typedef struct USFM_Token {
  * always a node's first child; ATTRIBUTES appear where they were
  * written (last child of a char span, after the ARGUMENT of \periph).
  * ------------------------------------------------------------------- */
+/* A node, by value: USFM_Ast_GetNode returns a copy (16 bytes, two
+ * registers on x86-64 and AArch64), never a pointer into the tree. The
+ * parent is not in it: see USFM_Node_GetParent. */
 typedef struct USFM_Node {
-    uint32_t    parent;                 /* USFM_NIL for the root */
-    uint32_t    end;                    /* one past last descendant */
     USFM_Span   span;                   /* source bytes covered */
+    uint32_t    end;                    /* absolute: one past the last
+                                           node of this subtree */
     USFM_Marker marker;
-    uint8_t     kind;                   /* enum USFM_AstKind */
+    uint8_t     kind;                   /* enum USFM_AstKind; 0 for an
+                                           index out of range */
     uint8_t     level_flags;            /* see the flag enums above */
 } USFM_Node;
 
@@ -506,9 +516,12 @@ typedef struct USFM_Ast USFM_Ast;       /* opaque */
 enum {
     USFM_PARSE_DEFAULT = 0x00,
     USFM_PARSE_COPY_INPUT = 0x01,       /* handle owns a copy of input */
-    USFM_PARSE_NO_UTF8_CHECK = 0x02     /* skip UTF-8 validation: no
+    USFM_PARSE_NO_UTF8_CHECK = 0x02,    /* skip UTF-8 validation: no
                                            INVALID_UTF8 diagnostics or
                                            USFM_TF_INVALID_UTF8 flags */
+    USFM_PARSE_BUILD_PARENTS = 0x04     /* build the parent column during
+                                           the parse (see
+                                           USFM_Node_GetParent) */
 };
 
 typedef struct USFM_VerseRef {
@@ -552,7 +565,6 @@ USFM_API const char *USFM_Ast_GetInput(const USFM_Ast *ast, uint32_t *length);
 USFM_API const USFM_Diagnostic *USFM_Ast_GetDiagnostics(const USFM_Ast *ast,
                                                         uint32_t *count);
 USFM_API uint32_t USFM_Ast_GetDroppedDiagnosticCount(const USFM_Ast *ast);
-USFM_API const USFM_Node *USFM_Ast_GetNodes(const USFM_Ast *ast, uint32_t *count);
 USFM_API const USFM_ChapterEntry *USFM_Ast_GetChapters(const USFM_Ast *ast,
                                                        uint32_t *count);
 USFM_API const USFM_VerseEntry *USFM_Ast_GetVerses(const USFM_Ast *ast,
@@ -563,6 +575,40 @@ USFM_API uint32_t    USFM_Ast_GetMaxChapterNumber(const USFM_Ast *ast);
 USFM_API const char *USFM_Ast_GetBookCode(const USFM_Ast *ast);
 /* Resolved enum USFM_Version: never AUTO after parsing. */
 USFM_API uint8_t     USFM_Ast_GetVersion(const USFM_Ast *ast);
+
+/* ---------------------------------------------------------------------
+ * Reading nodes. i is a node index, 0 .. USFM_Ast_GetNodeCount - 1.
+ * For an index out of range (or a NULL ast) GetNode returns a node of
+ * kind 0, the single-field getters return 0 (an empty span), the
+ * structure functions return USFM_NIL and GetText returns NULL.
+ * ------------------------------------------------------------------- */
+USFM_API uint32_t    USFM_Ast_GetNodeCount(const USFM_Ast *ast);
+USFM_API USFM_Node   USFM_Ast_GetNode(const USFM_Ast *ast, uint32_t i);
+
+/* One field of node i, without copying the rest. LevelFlags is the raw
+ * level_flags byte: split it with USFM_LEVEL / USFM_FLAGS. */
+USFM_API uint8_t     USFM_Ast_GetNodeKind(const USFM_Ast *ast, uint32_t i);
+USFM_API USFM_Marker USFM_Ast_GetNodeMarker(const USFM_Ast *ast, uint32_t i);
+USFM_API uint8_t     USFM_Ast_GetNodeLevelFlags(const USFM_Ast *ast, uint32_t i);
+USFM_API USFM_Span   USFM_Ast_GetNodeSpan(const USFM_Ast *ast, uint32_t i);
+USFM_API uint32_t    USFM_Ast_GetNodeEnd(const USFM_Ast *ast, uint32_t i);
+
+/* The parent of node i (USFM_NIL for the root). Nodes don't store their
+ * parent: the first call builds a parent column for the whole tree in
+ * one pass (about 1 ns per node) and keeps it until USFM_Ast_Free. That
+ * first call writes to the AST, so it is not thread-safe; to share a
+ * tree between threads, parse with USFM_PARSE_BUILD_PARENTS, which
+ * builds the column during the parse. If the column can't be allocated,
+ * each call scans back from i instead (slower, same answer). */
+USFM_API uint32_t    USFM_Node_GetParent(const USFM_Ast *ast, uint32_t i);
+/* i + 1 if node i has children, else USFM_NIL. */
+USFM_API uint32_t    USFM_Node_GetFirstChild(const USFM_Ast *ast, uint32_t i);
+/* The next node with the same parent, or USFM_NIL. Uses the parent
+ * column (built on the first call, as for USFM_Node_GetParent). */
+USFM_API uint32_t    USFM_Node_GetNextSibling(const USFM_Ast *ast, uint32_t i);
+/* The raw source bytes node i covers (its span), escapes not cooked.
+ * Not NUL-terminated. NULL (and *length 0) when out of range. */
+USFM_API const char *USFM_Node_GetText(const USFM_Ast *ast, uint32_t i, uint32_t *length);
 
 /* Return the node index, or USFM_NIL when absent (*out untouched). A
  * repeated chapter number finds the first occurrence; chapter 0 finds
@@ -606,6 +652,9 @@ typedef struct USFM_VerseIter {
     uint32_t        position;           /* private */
     uint32_t        end;                /* private */
     uint32_t        flags;
+    uint32_t        depth;              /* private */
+    uint32_t        stack[USFM_STACK_DEPTH]; /* private: the open
+                                           containers, outermost first */
 } USFM_VerseIter;
 
 /* Yields the verse's content in reading order, crossing paragraphs.
@@ -644,15 +693,12 @@ USFM_API int  USFM_ChapterVerseIter_Next(USFM_ChapterVerseIter *it,
     typedef char usfm_static_assert_##name[(cond) ? 1 : -1]
 USFM_STATIC_ASSERT(span_size,       sizeof(USFM_Span) == 8);
 USFM_STATIC_ASSERT(token_size,      sizeof(USFM_Token) == 12);
-USFM_STATIC_ASSERT(node_size,       sizeof(USFM_Node) == 20);
+USFM_STATIC_ASSERT(node_size,       sizeof(USFM_Node) == 16);
 USFM_STATIC_ASSERT(diagnostic_size, sizeof(USFM_Diagnostic) == 12);
 USFM_STATIC_ASSERT(chapter_size,    sizeof(USFM_ChapterEntry) == 20);
 USFM_STATIC_ASSERT(verse_size,      sizeof(USFM_VerseEntry) == 16);
 USFM_STATIC_ASSERT(verse_ref_size,  sizeof(USFM_VerseRef) == 8);
 USFM_STATIC_ASSERT(verse_item_size, sizeof(USFM_VerseItem) == 24);
-USFM_STATIC_ASSERT(node_offsets,    offsetof(USFM_Node, span) == 8 &&
-                                    offsetof(USFM_Node, marker) == 16 &&
-                                    offsetof(USFM_Node, kind) == 18);
 USFM_STATIC_ASSERT(chapter_offsets, offsetof(USFM_ChapterEntry, node) == 4 &&
                                     offsetof(USFM_ChapterEntry, first_verse) == 12);
 USFM_STATIC_ASSERT(verse_offsets,   offsetof(USFM_VerseEntry, node) == 8 &&
@@ -676,12 +722,14 @@ USFM_STATIC_ASSERT(alc_layout,      sizeof(USFM_Alc) == 4 * USFM__P &&
                                     offsetof(USFM_Alc, resize) == USFM__P &&
                                     offsetof(USFM_Alc, dealloc) == 2 * USFM__P &&
                                     offsetof(USFM_Alc, ctx) == 3 * USFM__P);
-/* ast, then three u32s, padded to a multiple of P. */
+/* ast, then four u32s and the stack, padded to a multiple of P. */
 USFM_STATIC_ASSERT(verse_iter_layout,
-                   sizeof(USFM_VerseIter) == (USFM__P + 12 + USFM__P - 1) / USFM__P * USFM__P &&
+                   sizeof(USFM_VerseIter) ==
+                       (USFM__P + 16 + 4 * USFM_STACK_DEPTH + USFM__P - 1) / USFM__P * USFM__P &&
                    offsetof(USFM_VerseIter, position) == USFM__P &&
                    offsetof(USFM_VerseIter, end) == USFM__P + 4 &&
-                   offsetof(USFM_VerseIter, flags) == USFM__P + 8);
+                   offsetof(USFM_VerseIter, flags) == USFM__P + 8 &&
+                   offsetof(USFM_VerseIter, stack) == USFM__P + 16);
 USFM_STATIC_ASSERT(chapter_iter_layout,
                    sizeof(USFM_ChapterIter) == USFM__P + 8 &&
                    offsetof(USFM_ChapterIter, position) == USFM__P &&
@@ -2534,6 +2582,24 @@ static int usfm__scan_next_scalar(USFM_Scanner *s, USFM_ScanToken *t)
 
 /* ===== AST handle ===== */
 
+/* Nodes are stored as columns, one array per group of fields, all
+ * indexed by node: span[i], end[i] and meta[i] (marker, kind and flags,
+ * which are mostly read together). The three arrays share one block,
+ * span first so every column stays aligned:
+ *
+ *     [ span: 8 B x capacity | end: 4 B x capacity | meta: 4 B x capacity ]
+ *
+ * 16 bytes per node. Read and write them only through a USFM__NodeView
+ * and the USFM__N_* macros below. Parents are not stored: see
+ * USFM_Node_GetParent. */
+typedef struct USFM__NodeMeta {
+    USFM_Marker marker;
+    uint8_t     kind;
+    uint8_t     level_flags;
+} USFM__NodeMeta;
+
+#define USFM__NODE_BYTES (sizeof(USFM_Span) + sizeof(uint32_t) + sizeof(USFM__NodeMeta))
+
 struct USFM_Ast {
     USFM_Alc           alc;                 /* copy of the caller's allocator */
     const char        *input;
@@ -2543,8 +2609,12 @@ struct USFM_Ast {
     uint8_t            chapters_sorted;     /* strictly increasing numbers */
     uint8_t            verses_sorted;       /* per chapter: increasing, no overlap */
     uint8_t            reserved;
-    USFM_Node         *nodes;
+    USFM_Span         *node_span;           /* the node block (see above) */
+    uint32_t          *node_end;            /* ... inside it */
+    USFM__NodeMeta    *node_meta;           /* ... inside it */
     uint32_t           node_count, node_capacity;
+    uint32_t          *parents;             /* node_count entries, built on
+                                               first use; NULL until then */
     USFM_ChapterEntry *chapters;
     uint32_t           chapter_count, chapter_capacity;
     USFM_VerseEntry   *verses;
@@ -2557,12 +2627,80 @@ struct USFM_Ast {
     char               book_code[4];        /* NUL-terminated */
 };
 
+/* Node storage, seen through a view. Every read and write of node
+ * fields inside the library goes through a view and the USFM__N_*
+ * macros, so the storage layout (one array of structs today) can change
+ * in one place.
+ *
+ * Take a view at the top of a function with usfm__node_view(ast) and
+ * use it until the next usfm__append, which may move the storage. The
+ * view is a local copy of the storage pointer(s): the compiler keeps it
+ * in a register, where `ast->node_meta` would be reloaded after every
+ * byte store (a uint8_t store may alias any memory, including `ast`). */
+typedef struct USFM__NodeView {
+    USFM_Span      *span;
+    uint32_t       *end;
+    USFM__NodeMeta *meta;
+} USFM__NodeView;
+
+static USFM__NodeView usfm__node_view(const USFM_Ast *ast)
+{
+    USFM__NodeView v;
+    v.span = ast->node_span;
+    v.end = ast->node_end;
+    v.meta = ast->node_meta;
+    return v;
+}
+
+/* Node fields, by index, through view v. Each is an lvalue: read it,
+ * or assign to it. */
+#define USFM__N_KIND(v, i)     ((v).meta[(i)].kind)
+#define USFM__N_MARKER(v, i)   ((v).meta[(i)].marker)
+#define USFM__N_FLAGS(v, i)    ((v).meta[(i)].level_flags)
+#define USFM__N_END(v, i)      ((v).end[(i)])
+#define USFM__N_SPAN(v, i)     ((v).span[(i)])
+#define USFM__N_SPAN_OFF(v, i) ((v).span[(i)].offset)
+#define USFM__N_SPAN_LEN(v, i) ((v).span[(i)].length)
+
+/* Points ast's columns into `block`, which holds `capacity` nodes. */
+static void usfm__set_node_block(USFM_Ast *ast, void *block, uint32_t capacity)
+{
+    ast->node_span = (USFM_Span *)block;
+    ast->node_end = (uint32_t *)(ast->node_span + capacity);
+    ast->node_meta = (USFM__NodeMeta *)(ast->node_end + capacity);
+    ast->node_capacity = capacity;
+}
+
+/* Makes room for one more node: a block of twice the capacity, each
+ * column copied to its new place, the old block freed. Returns 0 (and
+ * leaves everything as it was) if the block can't be allocated. */
+static int usfm__grow_nodes(USFM_Ast *ast)
+{
+    uint32_t n = ast->node_count;
+    uint32_t capacity = usfm__grow_capacity(ast->node_capacity, (uint32_t)USFM__NODE_BYTES, n + 1);
+    USFM_Span *old = ast->node_span;
+    uint32_t *old_end = ast->node_end;
+    USFM__NodeMeta *old_meta = ast->node_meta;
+    uint32_t old_capacity = ast->node_capacity;
+    void *block;
+    if (capacity == 0) return 0;
+    block = usfm__alloc(&ast->alc, (size_t)capacity * USFM__NODE_BYTES);
+    if (block == NULL) return 0;
+    usfm__set_node_block(ast, block, capacity);
+    memcpy(ast->node_span, old, (size_t)n * sizeof *old);
+    memcpy(ast->node_end, old_end, (size_t)n * sizeof *old_end);
+    memcpy(ast->node_meta, old_meta, (size_t)n * sizeof *old_meta);
+    usfm__free(&ast->alc, old, (size_t)old_capacity * USFM__NODE_BYTES);
+    return 1;
+}
+
 USFM_API void USFM_Ast_Free(USFM_Ast *ast)
 {
     USFM_Alc alc;
     if (ast == NULL) return;
     alc = ast->alc;
-    usfm__free(&alc, ast->nodes, (size_t)ast->node_capacity * sizeof(USFM_Node));
+    usfm__free(&alc, ast->node_span, (size_t)ast->node_capacity * USFM__NODE_BYTES);
+    usfm__free(&alc, ast->parents, (size_t)ast->node_count * sizeof(uint32_t));
     usfm__free(&alc, ast->chapters, (size_t)ast->chapter_capacity * sizeof(USFM_ChapterEntry));
     usfm__free(&alc, ast->verses, (size_t)ast->verse_capacity * sizeof(USFM_VerseEntry));
     usfm__free(&alc, ast->diagnostics,
@@ -2632,6 +2770,8 @@ typedef struct USFM_Parser {
 #endif
     uint32_t         depth;
     uint32_t         last_end;          /* end of the last token placed */
+    uint32_t         closed_at;         /* node count at the last close:
+                                           see usfm__trim_last_text */
     uint32_t         text_node;         /* last TEXT node made from a TEXT
                                            token, or USFM_NIL ... */
     uint32_t         text_offset;       /* ... its span offset ... */
@@ -3191,7 +3331,7 @@ USFM__NOINLINE static uint8_t usfm__check_utf8(USFM_Parser *p, uint8_t kind, USF
     if (usfm__utf8_valid(p->ast->input + span.offset, span.length)) return 0;
     at = usfm__utf8_check(p->ast->input + span.offset, span.length, &bad);
     USFM_ASSERT(at < span.length && bad >= 1 && bad <= 3);
-    if (p->depth > 0) context = p->ast->nodes[p->stack[p->depth - 1].node].marker;
+    if (p->depth > 0) context = USFM__N_MARKER(usfm__node_view(p->ast), p->stack[p->depth - 1].node);
     usfm__diag(p, USFM_DIAGNOSTIC_INVALID_UTF8, usfm__span(span.offset + at, bad), context);
     return USFM_TF_INVALID_UTF8;
 }
@@ -3246,26 +3386,22 @@ USFM__INLINE uint32_t usfm__append(USFM_Parser *p, uint8_t kind, USFM_Span span,
                              USFM_Marker marker, uint8_t level_flags)
 {
     USFM_Ast *ast = p->ast;
-    USFM_Node *n;
+    USFM__NodeView v;
     uint32_t index, span_end;
     if (p->failed) return USFM_NIL;
     if (ast->node_count == ast->node_capacity) {
-        void *grown = usfm__grow(&ast->alc, ast->nodes, &ast->node_capacity,
-                                 sizeof(USFM_Node), ast->node_count + 1);
-        if (grown == NULL) {
+        if (!usfm__grow_nodes(ast)) {
             p->failed = 1;
             return USFM_NIL;
         }
-        ast->nodes = (USFM_Node *)grown;
     }
     index = ast->node_count++;
-    n = &ast->nodes[index];
-    n->parent = p->depth > 0 ? p->stack[p->depth - 1].node : USFM_NIL;
-    n->end = index + 1;
-    n->span = span;
-    n->marker = marker;
-    n->kind = kind;
-    n->level_flags = level_flags;
+    v = usfm__node_view(ast);           /* after any growth */
+    USFM__N_END(v, index) = index + 1;
+    USFM__N_SPAN(v, index) = span;
+    USFM__N_MARKER(v, index) = marker;
+    USFM__N_KIND(v, index) = kind;
+    USFM__N_FLAGS(v, index) = level_flags;
     span_end = span.offset + span.length;
     if (span_end > p->last_end) p->last_end = span_end;
     return index;
@@ -3308,14 +3444,14 @@ static uint32_t usfm__open_tok(USFM_Parser *p, uint8_t kind, const USFM_ScanToke
  * (or to an end marker the caller just accounted for in last_end). */
 static void usfm__close_top(USFM_Parser *p)
 {
-    USFM_Frame *f;
-    USFM_Node *n;
+    USFM__NodeView v = usfm__node_view(p->ast);
+    uint32_t node;
     USFM_ASSERT(p->depth > 1);
-    f = &p->stack[--p->depth];
-    n = &p->ast->nodes[f->node];
-    n->end = p->ast->node_count;
-    if (p->last_end > n->span.offset + n->span.length) {
-        n->span.length = p->last_end - n->span.offset;
+    node = p->stack[--p->depth].node;
+    p->closed_at = p->ast->node_count;
+    USFM__N_END(v, node) = p->ast->node_count;
+    if (p->last_end > USFM__N_SPAN_OFF(v, node) + USFM__N_SPAN_LEN(v, node)) {
+        USFM__N_SPAN_LEN(v, node) = p->last_end - USFM__N_SPAN_OFF(v, node);
     }
 }
 
@@ -3324,11 +3460,14 @@ static void usfm__close_top(USFM_Parser *p)
 static void usfm__close_implicit(USFM_Parser *p)
 {
     const USFM_Frame *f = &p->stack[p->depth - 1];
-    const USFM_Node *n = &p->ast->nodes[f->node];
     int report = f->kind == USFM_AST_NOTE || f->kind == USFM_AST_FIGURE ||
                  (f->kind == USFM_AST_CHAR && !(f->flags & USFM_FRAME_NOTE_PART) &&
                   p->version >= USFM_VERSION_3_1);
-    if (report) usfm__diag(p, USFM_DIAGNOSTIC_UNCLOSED_MARKER, n->span, n->marker);
+    if (report) {
+        USFM__NodeView v = usfm__node_view(p->ast);
+        usfm__diag(p, USFM_DIAGNOSTIC_UNCLOSED_MARKER, USFM__N_SPAN(v, f->node),
+                   USFM__N_MARKER(v, f->node));
+    }
     usfm__close_top(p);
 }
 
@@ -3360,36 +3499,42 @@ static uint32_t usfm__find_kind(const USFM_Parser *p, uint8_t kind)
 }
 
 /* Trims trailing whitespace from the last TEXT node if it belongs to the
- * open top container, removing the node if nothing is left. Called
+ * open top container, removing the node if nothing is left. A node
+ * belongs to the top exactly when no frame closed after it was
+ * appended: only closes change the top without appending, and the
+ * first close after it pops the frame it went into. So the test is
+ * "its index is at least p->closed_at". It still holds for the node
+ * before, after a removal. Called
  * before paragraph-level markers, \v and the end of input. The scanner
  * set HAS_LOOSE_WS from the untrimmed text, so it is recomputed from
  * what is left (only whitespace is trimmed: the other flags stay). */
 static void usfm__trim_last_text(USFM_Parser *p)
 {
     USFM_Ast *ast = p->ast;
-    USFM_Node *n;
-    if (ast->node_count == 0) return;
-    n = &ast->nodes[ast->node_count - 1];
-    if (n->kind != USFM_AST_TEXT || n->parent != p->stack[p->depth - 1].node) return;
-    while (n->span.length > 0) {
-        char c = ast->input[n->span.offset + n->span.length - 1];
+    USFM__NodeView v = usfm__node_view(ast);
+    uint32_t last;
+    if (ast->node_count <= p->closed_at) return;
+    last = ast->node_count - 1;
+    if (USFM__N_KIND(v, last) != USFM_AST_TEXT) return;
+    while (USFM__N_SPAN_LEN(v, last) > 0) {
+        char c = ast->input[USFM__N_SPAN_OFF(v, last) + USFM__N_SPAN_LEN(v, last) - 1];
         if (c != ' ' && c != '\t' && c != '\r' && c != '\n') break;
-        n->span.length--;
+        USFM__N_SPAN_LEN(v, last)--;
     }
-    if (n->span.length == 0) {
+    if (USFM__N_SPAN_LEN(v, last) == 0) {
         ast->node_count--;
-    } else if (n->level_flags & USFM_TF_HAS_LOOSE_WS) {
+    } else if (USFM__N_FLAGS(v, last) & USFM_TF_HAS_LOOSE_WS) {
         /* Only the CR/LF/TAB flag can change: trimmed bytes are ASCII
          * blanks, so validity (USFM_TF_INVALID_UTF8) is unchanged too.
          * For a node straight from a TEXT token the scanner recorded its
          * first CR/LF/TAB, so this is O(1); otherwise rescan (rare). */
-        if (ast->node_count - 1 == p->text_node && n->span.offset == p->text_offset) {
-            if (p->text_first_loose >= n->span.offset + n->span.length) {
-                n->level_flags &= (uint8_t)~USFM_TF_HAS_LOOSE_WS;
+        if (last == p->text_node && USFM__N_SPAN_OFF(v, last) == p->text_offset) {
+            if (p->text_first_loose >= USFM__N_SPAN_OFF(v, last) + USFM__N_SPAN_LEN(v, last)) {
+                USFM__N_FLAGS(v, last) &= (uint8_t)~USFM_TF_HAS_LOOSE_WS;
             }
         } else {
-            n->level_flags = (uint8_t)(usfm__text_flags(ast->input, n->span) |
-                                       (n->level_flags & USFM_TF_INVALID_UTF8));
+            USFM__N_FLAGS(v, last) = (uint8_t)(usfm__text_flags(ast->input, USFM__N_SPAN(v, last)) |
+                                                 (USFM__N_FLAGS(v, last) & USFM_TF_INVALID_UTF8));
         }
     }
 }
@@ -3699,7 +3844,7 @@ static void usfm__on_verse(USFM_Parser *p, const USFM_ScanToken *t)
     k = usfm__top_kind(p);
     if (p->depth > 1 &&
         (k == USFM_AST_HEADER ||
-         (k == USFM_AST_PARA && (ast->nodes[p->stack[p->depth - 1].node].level_flags & USFM_NF_HEADING)))) {
+         (k == USFM_AST_PARA && (USFM__N_FLAGS(usfm__node_view(ast), p->stack[p->depth - 1].node) & USFM_NF_HEADING)))) {
         usfm__close_implicit(p);
     }
     usfm__ensure_inline(p, t->tok.span.offset);
@@ -3727,7 +3872,7 @@ static void usfm__node_name(const USFM_Parser *p, uint32_t node, uint32_t *offse
 {
     const char *in = p->ast->input;
     uint32_t len = p->ast->input_length;
-    uint32_t i = p->ast->nodes[node].span.offset + 1, start;
+    uint32_t i = USFM__N_SPAN_OFF(usfm__node_view(p->ast), node) + 1, start;
     if (i < len && in[i] == '+') i++;
     start = i;
     while (i < len && (USFM_ByteClass[(uint8_t)in[i]] & USFM_BC_NAME)) i++;
@@ -3750,10 +3895,10 @@ static int usfm__closer_matches(const USFM_Parser *p, const USFM_ScanToken *clos
 static int usfm__frame_matches(const USFM_Parser *p, const USFM_Frame *f,
                                const USFM_ScanToken *closer)
 {
-    const USFM_Node *n = &p->ast->nodes[f->node];
+    USFM_Marker marker = USFM__N_MARKER(usfm__node_view(p->ast), f->node);
     uint32_t offset = 0, length = 0;
-    if (n->marker == USFM_M_UNKNOWN) usfm__node_name(p, f->node, &offset, &length);
-    return usfm__closer_matches(p, closer, n->marker, offset, length);
+    if (marker == USFM_M_UNKNOWN) usfm__node_name(p, f->node, &offset, &length);
+    return usfm__closer_matches(p, closer, marker, offset, length);
 }
 
 /* 32-bit FNV-1a of an unknown marker's name bytes. */
@@ -4047,11 +4192,12 @@ static void usfm__on_char(USFM_Parser *p, const USFM_ScanToken *t)
     if (!(t->tok.level_flags & USFM_TF_NESTED)) {
         while (p->depth > 1) {
             const USFM_Frame *top = &p->stack[p->depth - 1];
-            const USFM_Node *outer = &p->ast->nodes[top->node];
+            USFM_Marker outer;
             uint32_t offset = 0, length = 0;
             if (top->kind != USFM_AST_CHAR || (top->flags & USFM_FRAME_NOTE_PART)) break;
-            if (outer->marker == USFM_M_UNKNOWN) usfm__node_name(p, top->node, &offset, &length);
-            if (usfm__closer_ahead(p, outer->marker, offset, length)) break;
+            outer = USFM__N_MARKER(usfm__node_view(p->ast), top->node);
+            if (outer == USFM_M_UNKNOWN) usfm__node_name(p, top->node, &offset, &length);
+            if (usfm__closer_ahead(p, outer, offset, length)) break;
             usfm__close_implicit(p);
         }
     }
@@ -4104,7 +4250,7 @@ static void usfm__on_close(USFM_Parser *p, const USFM_ScanToken *t)
     uint32_t d, end = usfm__tok_end(t);
     if (t->u.name_length == 0) {          /* "\*" ends a milestone */
         if (usfm__top_kind(p) == USFM_AST_MILESTONE) {
-            p->ast->nodes[p->stack[p->depth - 1].node].level_flags |= USFM_TF_SELF_CLOSED;
+            USFM__N_FLAGS(usfm__node_view(p->ast), p->stack[p->depth - 1].node) |= USFM_TF_SELF_CLOSED;
             if (end > p->last_end) p->last_end = end;
             usfm__close_top(p);
         } else {
@@ -4172,9 +4318,10 @@ static void usfm__on_sidebar(USFM_Parser *p, const USFM_ScanToken *t)
     usfm__trim_last_text(p);
     if (open != 0) {
         /* Sidebars can't nest: the open one was never closed by \esbe. */
-        const USFM_Node *n = &p->ast->nodes[p->stack[open - 1].node];
+        USFM__NodeView v = usfm__node_view(p->ast);
+        uint32_t node = p->stack[open - 1].node;
         usfm__close_to_depth(p, open);
-        usfm__diag(p, USFM_DIAGNOSTIC_UNCLOSED_MARKER, n->span, n->marker);
+        usfm__diag(p, USFM_DIAGNOSTIC_UNCLOSED_MARKER, USFM__N_SPAN(v, node), USFM__N_MARKER(v, node));
         usfm__close_top(p);
     }
     usfm__close_to_block(p, 0);
@@ -4302,7 +4449,7 @@ static void usfm__finish(USFM_Parser *p)
     USFM_Ast *ast = p->ast;
     usfm__trim_last_text(p);
     while (p->depth > 1) usfm__close_implicit(p);
-    ast->nodes[0].end = ast->node_count;
+    USFM__N_END(usfm__node_view(ast), 0) = ast->node_count;
     if (ast->chapter_count > 0 && ast->chapters[ast->chapter_count - 1].end_node == USFM_NIL) {
         ast->chapters[ast->chapter_count - 1].end_node = ast->node_count;
     }
@@ -4311,8 +4458,33 @@ static void usfm__finish(USFM_Parser *p)
     }
 }
 
-/* Cap on the initial node-array estimate (1 << 20 nodes = 20 MiB). */
+/* Cap on the initial node-array estimate (1 << 20 nodes = 16 MiB). */
 #define USFM__NODE_ESTIMATE_MAX (1u << 20)
+
+/* Builds the parent column. Returns 0 if it can't be allocated. The
+ * parent of i is the nearest of i - 1, its parent, its grandparent ...
+ * whose subtree reaches past i: in preorder, i - 1 is either i's parent
+ * or a descendant of one of i's earlier siblings. Each step up passes a
+ * subtree that ended before i and is never passed again, so the whole
+ * pass is O(n). The root's subtree covers every node, so the climb
+ * always stops. */
+static int usfm__build_parents(USFM_Ast *ast)
+{
+    USFM__NodeView v = usfm__node_view(ast);
+    uint32_t n = ast->node_count, i;
+    uint32_t *parents;
+    if (ast->parents != NULL) return 1;
+    parents = (uint32_t *)usfm__alloc(&ast->alc, (size_t)n * sizeof *parents);
+    if (parents == NULL) return 0;
+    parents[0] = USFM_NIL;
+    for (i = 1; i < n; i++) {
+        uint32_t c = i - 1;
+        while (USFM__N_END(v, c) <= i) c = parents[c];
+        parents[i] = c;
+    }
+    ast->parents = parents;
+    return 1;
+}
 
 /* Internal parse options: the seams the tests drive. USFM_Ast_ParseOpts
  * passes NULL, meaning all defaults. */
@@ -4389,14 +4561,13 @@ static USFM_Ast *usfm__parse_opts_impl(const char *input, uint32_t input_length,
      * growth allocates only what the tree really needs. */
     estimate = input_length / 6u + 16u;
     if (estimate > USFM__NODE_ESTIMATE_MAX) estimate = USFM__NODE_ESTIMATE_MAX;
-    grown = usfm__alloc(alc, (size_t)estimate * sizeof(USFM_Node));
-    if (grown != NULL) ast->node_capacity = estimate;
+    grown = usfm__alloc(alc, (size_t)estimate * USFM__NODE_BYTES);
     if (grown == NULL) {
         USFM_Ast_Free(ast);
         usfm__set_err(err, USFM_ERR_NOMEM, 0);
         return NULL;
     }
-    ast->nodes = (USFM_Node *)grown;
+    usfm__set_node_block(ast, grown, estimate);
 
     memset(&p, 0, sizeof p);
     p.ast = ast;
@@ -4440,6 +4611,11 @@ static USFM_Ast *usfm__parse_opts_impl(const char *input, uint32_t input_length,
         return NULL;
     }
     ast->version = p.version;
+    if ((flags & USFM_PARSE_BUILD_PARENTS) && !usfm__build_parents(ast)) {
+        USFM_Ast_Free(ast);
+        usfm__set_err(err, USFM_ERR_NOMEM, input_length);
+        return NULL;
+    }
     if (ast->dropped_diagnostics > 0) {
         usfm__set_err(err, USFM_ERR_NOMEM, ast->first_dropped_offset);
     }
@@ -4485,10 +4661,99 @@ USFM_API uint32_t USFM_Ast_GetDroppedDiagnosticCount(const USFM_Ast *ast)
     return ast ? ast->dropped_diagnostics : 0;
 }
 
-USFM_API const USFM_Node *USFM_Ast_GetNodes(const USFM_Ast *ast, uint32_t *count)
+/* ===== Reading nodes ===== */
+
+USFM_API uint32_t USFM_Ast_GetNodeCount(const USFM_Ast *ast)
 {
-    if (count) *count = ast ? ast->node_count : 0;
-    return ast ? ast->nodes : NULL;
+    return ast ? ast->node_count : 0;
+}
+
+USFM_API USFM_Node USFM_Ast_GetNode(const USFM_Ast *ast, uint32_t i)
+{
+    USFM_Node n;
+    USFM__NodeView v;
+    memset(&n, 0, sizeof n);
+    if (ast == NULL || i >= ast->node_count) return n;
+    v = usfm__node_view(ast);
+    n.span = USFM__N_SPAN(v, i);
+    n.end = USFM__N_END(v, i);
+    n.marker = USFM__N_MARKER(v, i);
+    n.kind = USFM__N_KIND(v, i);
+    n.level_flags = USFM__N_FLAGS(v, i);
+    return n;
+}
+
+USFM_API uint8_t USFM_Ast_GetNodeKind(const USFM_Ast *ast, uint32_t i)
+{
+    return ast && i < ast->node_count ? USFM__N_KIND(usfm__node_view(ast), i) : 0;
+}
+
+USFM_API USFM_Marker USFM_Ast_GetNodeMarker(const USFM_Ast *ast, uint32_t i)
+{
+    return ast && i < ast->node_count ? USFM__N_MARKER(usfm__node_view(ast), i) : 0;
+}
+
+USFM_API uint8_t USFM_Ast_GetNodeLevelFlags(const USFM_Ast *ast, uint32_t i)
+{
+    return ast && i < ast->node_count ? USFM__N_FLAGS(usfm__node_view(ast), i) : 0;
+}
+
+USFM_API USFM_Span USFM_Ast_GetNodeSpan(const USFM_Ast *ast, uint32_t i)
+{
+    return ast && i < ast->node_count ? USFM__N_SPAN(usfm__node_view(ast), i) : usfm__span(0, 0);
+}
+
+USFM_API uint32_t USFM_Ast_GetNodeEnd(const USFM_Ast *ast, uint32_t i)
+{
+    return ast && i < ast->node_count ? USFM__N_END(usfm__node_view(ast), i) : 0;
+}
+
+USFM_API uint32_t USFM_Node_GetParent(const USFM_Ast *ast, uint32_t i)
+{
+    USFM__NodeView v;
+    uint32_t c;
+    if (ast == NULL || i >= ast->node_count) return USFM_NIL;
+    /* The AST is const to callers; the column is a cache it owns. */
+    if (ast->parents != NULL || usfm__build_parents((USFM_Ast *)ast)) {
+        return ast->parents[i];
+    }
+    /* No memory for the column: the parent is the nearest earlier node
+     * whose subtree reaches past i (O(i)). */
+    v = usfm__node_view(ast);
+    for (c = i; c > 0; c--) {
+        if (USFM__N_END(v, c - 1) > i) return c - 1;
+    }
+    return USFM_NIL;
+}
+
+USFM_API uint32_t USFM_Node_GetFirstChild(const USFM_Ast *ast, uint32_t i)
+{
+    if (ast == NULL || i >= ast->node_count) return USFM_NIL;
+    return i + 1 < USFM__N_END(usfm__node_view(ast), i) ? i + 1 : USFM_NIL;
+}
+
+USFM_API uint32_t USFM_Node_GetNextSibling(const USFM_Ast *ast, uint32_t i)
+{
+    USFM__NodeView v;
+    uint32_t parent, next;
+    if (ast == NULL || i >= ast->node_count) return USFM_NIL;
+    parent = USFM_Node_GetParent(ast, i);
+    if (parent == USFM_NIL) return USFM_NIL;
+    v = usfm__node_view(ast);
+    next = USFM__N_END(v, i);
+    return next < USFM__N_END(v, parent) ? next : USFM_NIL;
+}
+
+USFM_API const char *USFM_Node_GetText(const USFM_Ast *ast, uint32_t i, uint32_t *length)
+{
+    USFM_Span span;
+    if (ast == NULL || i >= ast->node_count) {
+        if (length) *length = 0;
+        return NULL;
+    }
+    span = USFM__N_SPAN(usfm__node_view(ast), i);
+    if (length) *length = span.length;
+    return ast->input + span.offset;
 }
 
 USFM_API const USFM_ChapterEntry *USFM_Ast_GetChapters(const USFM_Ast *ast, uint32_t *count)
@@ -4617,79 +4882,124 @@ USFM_API int USFM_ChapterVerseIter_Next(USFM_ChapterVerseIter *it, USFM_VerseEnt
     return 1;
 }
 
+/* Spans that sit inside a paragraph-level node (PARA, HEADER, CELL).
+ * Nothing above a paragraph-level node is a span or a PARA: the parser
+ * opens paragraphs, tables and headers only directly in a block (BOOK,
+ * SIDEBAR or PERIPHERAL). */
+static int usfm__is_inline_span(uint8_t kind)
+{
+    return kind == USFM_AST_CHAR || kind == USFM_AST_NOTE || kind == USFM_AST_FIGURE ||
+           kind == USFM_AST_MILESTONE;
+}
+
 USFM_API void USFM_VerseIter_Init(USFM_VerseIter *it, const USFM_Ast *ast,
                                   const USFM_VerseEntry *entry, uint32_t flags)
 {
+    USFM__NodeView v;
+    uint32_t verse, j, n = 0;
     it->ast = ast;
     it->flags = flags;
     it->position = 0;
     it->end = 0;
+    it->depth = 0;
     if (ast == NULL || entry == NULL || entry->node >= ast->node_count) return;
-    it->position = ast->nodes[entry->node].end;   /* skip VERSE + ARGUMENT */
+    v = usfm__node_view(ast);
+    verse = entry->node;
+    it->position = USFM__N_END(v, verse);   /* skip VERSE + ARGUMENT */
     it->end = entry->end_node <= ast->node_count ? entry->end_node : ast->node_count;
+    /* The verse's open containers, found without parents: a node before
+     * the verse is its ancestor exactly when its subtree reaches past
+     * it. Collected innermost first, up to the first that is not an
+     * inline span (its paragraph); the ancestors above that are blocks,
+     * which no item reports. Costs the nodes between the paragraph's
+     * start and the verse. */
+    for (j = verse; j > 0 && n < USFM_STACK_DEPTH; j--) {
+        if (USFM__N_END(v, j - 1) > verse) {
+            it->stack[n++] = j - 1;
+            if (!usfm__is_inline_span(USFM__N_KIND(v, j - 1))) break;
+        }
+    }
+    /* Outermost first. */
+    for (j = 0; j < n / 2; j++) {
+        uint32_t t = it->stack[j];
+        it->stack[j] = it->stack[n - 1 - j];
+        it->stack[n - 1 - j] = t;
+    }
+    it->depth = n;
 }
 
-static void usfm__verse_item(const USFM_Ast *ast, uint32_t node, uint8_t kind,
-                             USFM_VerseItem *item)
+/* Fills item for node, whose open containers are it->stack. */
+static void usfm__verse_item(const USFM_VerseIter *it, USFM__NodeView v, uint32_t node,
+                             uint8_t kind, USFM_VerseItem *item)
 {
-    const USFM_Node *nodes = ast->nodes;
-    uint32_t a = nodes[node].parent, steps;
+    uint32_t d;
     memset(item, 0, sizeof *item);
     item->kind = kind;
     item->node = node;
     item->para = kind == USFM_VITEM_PARA_BREAK ? node : USFM_NIL;
     item->style = USFM_NIL;
     item->text = (kind == USFM_VITEM_TEXT || kind == USFM_VITEM_OPTBREAK)
-                     ? nodes[node].span : usfm__span(nodes[node].span.offset, 0);
-    /* Bounded: a node has at most USFM_STACK_DEPTH ancestors. */
-    for (steps = 0; a != USFM_NIL && steps <= USFM_STACK_DEPTH; steps++) {
-        uint8_t k = nodes[a].kind;
+                     ? USFM__N_SPAN(v, node) : usfm__span(USFM__N_SPAN_OFF(v, node), 0);
+    for (d = it->depth; d > 0; d--) {          /* innermost first */
+        uint32_t a = it->stack[d - 1];
+        uint8_t k = USFM__N_KIND(v, a);
         if (k == USFM_AST_CHAR && item->style == USFM_NIL) item->style = a;
         if (k == USFM_AST_NOTE) item->in_note = 1;
         if (k == USFM_AST_PARA && item->para == USFM_NIL) item->para = a;
-        a = nodes[a].parent;
+    }
+}
+
+/* Steps into node i: the walk goes on at i + 1, inside it. */
+static void usfm__verse_enter(USFM_VerseIter *it, USFM__NodeView v, uint32_t i)
+{
+    it->position = i + 1;
+    if (USFM__N_END(v, i) > i + 1) {
+        USFM_ASSERT(it->depth < USFM_STACK_DEPTH);
+        if (it->depth < USFM_STACK_DEPTH) it->stack[it->depth++] = i;
     }
 }
 
 USFM_API int USFM_VerseIter_Next(USFM_VerseIter *it, USFM_VerseItem *item)
 {
     const USFM_Ast *ast = it->ast;
+    USFM__NodeView v;
     if (ast == NULL) return 0;
+    v = usfm__node_view(ast);
     /* Bounded: position strictly increases and never passes end. */
     while (it->position < it->end) {
         uint32_t i = it->position;
-        const USFM_Node *n = &ast->nodes[i];
-        uint32_t skip_to = n->end < it->end ? n->end : it->end;
-        switch (n->kind) {
+        uint32_t end = USFM__N_END(v, i);
+        uint32_t skip_to = end < it->end ? end : it->end;
+        /* Leave the containers that ended before i. */
+        while (it->depth > 0 && USFM__N_END(v, it->stack[it->depth - 1]) <= i) it->depth--;
+        switch (USFM__N_KIND(v, i)) {
         case USFM_AST_TEXT:
             it->position = i + 1;
-            usfm__verse_item(ast, i, USFM_VITEM_TEXT, item);
+            usfm__verse_item(it, v, i, USFM_VITEM_TEXT, item);
             return 1;
         case USFM_AST_OPTBREAK:
             it->position = i + 1;
-            usfm__verse_item(ast, i, USFM_VITEM_OPTBREAK, item);
+            usfm__verse_item(it, v, i, USFM_VITEM_OPTBREAK, item);
             return 1;
         case USFM_AST_NOTE:
-            it->position = (it->flags & USFM_VI_INCLUDE_NOTES) ? i + 1 : skip_to;
-            if (it->flags & USFM_VI_REPORT_NOTES) {
-                usfm__verse_item(ast, i, USFM_VITEM_NOTE, item);
-                return 1;
-            }
+            /* The item first: the note is not its own ancestor. */
+            if (it->flags & USFM_VI_REPORT_NOTES) usfm__verse_item(it, v, i, USFM_VITEM_NOTE, item);
+            if (it->flags & USFM_VI_INCLUDE_NOTES) usfm__verse_enter(it, v, i);
+            else it->position = skip_to;
+            if (it->flags & USFM_VI_REPORT_NOTES) return 1;
             break;
         case USFM_AST_PARA:
-            if ((n->level_flags & USFM_NF_HEADING) && !(it->flags & USFM_VI_INCLUDE_HEADINGS)) {
+            if ((USFM__N_FLAGS(v, i) & USFM_NF_HEADING) && !(it->flags & USFM_VI_INCLUDE_HEADINGS)) {
                 it->position = skip_to;
                 break;
             }
-            it->position = i + 1;
-            if (it->flags & USFM_VI_REPORT_BREAKS) {
-                usfm__verse_item(ast, i, USFM_VITEM_PARA_BREAK, item);
-                return 1;
-            }
+            if (it->flags & USFM_VI_REPORT_BREAKS) usfm__verse_item(it, v, i, USFM_VITEM_PARA_BREAK, item);
+            usfm__verse_enter(it, v, i);
+            if (it->flags & USFM_VI_REPORT_BREAKS) return 1;
             break;
         default:                        /* containers: step in; leaves:
                                            ARGUMENT / ATTRIBUTES skipped */
-            it->position = i + 1;
+            usfm__verse_enter(it, v, i);
             break;
         }
     }

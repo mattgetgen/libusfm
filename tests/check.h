@@ -87,8 +87,9 @@ static uint32_t check_utf8_first_bad(const char *str, uint32_t n, uint32_t *bad)
 
 static int check_ast(const USFM_Ast *ast)
 {
-    uint32_t count, input_length, chapter_count, verse_count, diag_count, i;
-    const USFM_Node *nodes = USFM_Ast_GetNodes(ast, &count);
+    uint32_t count = USFM_Ast_GetNodeCount(ast), input_length, chapter_count, verse_count,
+             diag_count, i;
+    USFM_Node root = USFM_Ast_GetNode(ast, 0);
     const char *input;
     const USFM_ChapterEntry *chapters = USFM_Ast_GetChapters(ast, &chapter_count);
     const USFM_VerseEntry *verses = USFM_Ast_GetVerses(ast, &verse_count);
@@ -96,11 +97,33 @@ static int check_ast(const USFM_Ast *ast)
     input = USFM_Ast_GetInput(ast, &input_length);
 
     if (count == 0) CHECK_AST_FAIL("no nodes");
-    if (nodes[0].kind != USFM_AST_BOOK || nodes[0].parent != USFM_NIL || nodes[0].end != count)
+    if (root.kind != USFM_AST_BOOK || USFM_Node_GetParent(ast, 0) != USFM_NIL || root.end != count)
         CHECK_AST_FAIL("node 0 is not a BOOK root covering every node");
     for (i = 0; i < count; i++) {
-        const USFM_Node *n = &nodes[i];
+        USFM_Node node = USFM_Ast_GetNode(ast, i);
+        const USFM_Node *n = &node;
         uint8_t k = n->kind;
+        uint32_t text_length, first_child, next_sibling;
+        const char *text = USFM_Node_GetText(ast, i, &text_length);
+        /* The single-field getters agree with GetNode. */
+        if (USFM_Ast_GetNodeKind(ast, i) != n->kind || USFM_Ast_GetNodeMarker(ast, i) != n->marker ||
+            USFM_Ast_GetNodeLevelFlags(ast, i) != n->level_flags ||
+            USFM_Ast_GetNodeEnd(ast, i) != n->end ||
+            USFM_Ast_GetNodeSpan(ast, i).offset != n->span.offset ||
+            USFM_Ast_GetNodeSpan(ast, i).length != n->span.length)
+            CHECK_AST_FAIL("node %u: a single-field getter disagrees with GetNode", i);
+        if (text != input + n->span.offset || text_length != n->span.length)
+            CHECK_AST_FAIL("node %u: GetText is not its span", i);
+        first_child = USFM_Node_GetFirstChild(ast, i);
+        if (first_child != (n->end > i + 1 ? i + 1 : USFM_NIL) ||
+            (first_child != USFM_NIL && USFM_Node_GetParent(ast, first_child) != i))
+            CHECK_AST_FAIL("node %u: first child %u", i, first_child);
+        next_sibling = USFM_Node_GetNextSibling(ast, i);
+        if (next_sibling != USFM_NIL
+                ? next_sibling != n->end ||
+                      USFM_Node_GetParent(ast, next_sibling) != USFM_Node_GetParent(ast, i)
+                : i > 0 && n->end != USFM_Ast_GetNodeEnd(ast, USFM_Node_GetParent(ast, i)))
+            CHECK_AST_FAIL("node %u: next sibling %u", i, next_sibling);
         if ((uint64_t)n->span.offset + n->span.length > input_length)
             CHECK_AST_FAIL("node %u span %u+%u outside input of %u", i,
                            n->span.offset, n->span.length, input_length);
@@ -120,29 +143,32 @@ static int check_ast(const USFM_Ast *ast)
                 CHECK_AST_FAIL("node %u is flagged invalid UTF-8 but its bytes are valid", i);
         }
         if (n->end < count &&
-            nodes[n->end].span.offset < (uint64_t)n->span.offset + n->span.length)
+            USFM_Ast_GetNodeSpan(ast, n->end).offset < (uint64_t)n->span.offset + n->span.length)
             CHECK_AST_FAIL("node %u (span %u+%u) overlaps next node %u at offset %u", i,
-                           n->span.offset, n->span.length, n->end, nodes[n->end].span.offset);
+                           n->span.offset, n->span.length, n->end,
+                           USFM_Ast_GetNodeSpan(ast, n->end).offset);
         if (k < USFM_AST_BOOK || k > USFM_AST_ATTRIBUTES) CHECK_AST_FAIL("node %u kind %u", i, k);
         if ((k == USFM_AST_TEXT || k == USFM_AST_OPTBREAK || k == USFM_AST_ARGUMENT ||
              k == USFM_AST_ATTRIBUTES) && n->end != i + 1)
             CHECK_AST_FAIL("leaf node %u has children", i);
         if (i > 0) {
-            uint32_t p = n->parent;
+            uint32_t p = USFM_Node_GetParent(ast, i);
+            USFM_Node parent;
             if (p >= i) CHECK_AST_FAIL("node %u parent %u is not before it", i, p);
-            if (i >= nodes[p].end || n->end > nodes[p].end)
+            parent = USFM_Ast_GetNode(ast, p);
+            if (i >= parent.end || n->end > parent.end)
                 CHECK_AST_FAIL("node %u not inside parent %u", i, p);
-            if (n->span.offset < nodes[p].span.offset ||
+            if (n->span.offset < parent.span.offset ||
                 (uint64_t)n->span.offset + n->span.length >
-                    (uint64_t)nodes[p].span.offset + nodes[p].span.length)
+                    (uint64_t)parent.span.offset + parent.span.length)
                 CHECK_AST_FAIL("node %u span %u+%u outside parent %u span %u+%u", i,
                                n->span.offset, n->span.length, p,
-                               nodes[p].span.offset, nodes[p].span.length);
+                               parent.span.offset, parent.span.length);
         }
     }
     for (i = 0; i < chapter_count; i++) {
         const USFM_ChapterEntry *c = &chapters[i];
-        if (c->node >= count || nodes[c->node].kind != USFM_AST_CHAPTER)
+        if (c->node >= count || USFM_Ast_GetNodeKind(ast, c->node) != USFM_AST_CHAPTER)
             CHECK_AST_FAIL("chapter %u node %u is not a CHAPTER", i, c->node);
         if (c->end_node <= c->node || c->end_node > count)
             CHECK_AST_FAIL("chapter %u end_node %u", i, c->end_node);
@@ -159,7 +185,7 @@ static int check_ast(const USFM_Ast *ast)
     }
     for (i = 0; i < verse_count; i++) {
         const USFM_VerseEntry *v = &verses[i];
-        if (v->node >= count || nodes[v->node].kind != USFM_AST_VERSE)
+        if (v->node >= count || USFM_Ast_GetNodeKind(ast, v->node) != USFM_AST_VERSE)
             CHECK_AST_FAIL("verse %u node %u is not a VERSE", i, v->node);
         if (v->end_node <= v->node || v->end_node > count)
             CHECK_AST_FAIL("verse %u end_node %u", i, v->end_node);
@@ -180,11 +206,11 @@ static int check_ast(const USFM_Ast *ast)
  * valid UTF-8. Returns the number of nodes that disagree. */
 static uint32_t check_utf8_flags(const USFM_Ast *ast)
 {
-    uint32_t count, input_length, i, wrong = 0;
-    const USFM_Node *nodes = USFM_Ast_GetNodes(ast, &count);
+    uint32_t count = USFM_Ast_GetNodeCount(ast), input_length, i, wrong = 0;
     const char *input = USFM_Ast_GetInput(ast, &input_length);
     for (i = 0; i < count; i++) {
-        const USFM_Node *n = &nodes[i];
+        USFM_Node node = USFM_Ast_GetNode(ast, i);
+        const USFM_Node *n = &node;
         uint32_t bad;
         int invalid;
         if (n->kind != USFM_AST_TEXT && n->kind != USFM_AST_ARGUMENT &&
@@ -201,13 +227,13 @@ static uint32_t check_utf8_flags(const USFM_Ast *ast)
  * the number of such bytes outside every one of them. */
 static uint32_t check_utf8_coverage(const USFM_Ast *ast)
 {
-    uint32_t count, input_length, i, missing = 0;
-    const USFM_Node *nodes = USFM_Ast_GetNodes(ast, &count);
+    uint32_t count = USFM_Ast_GetNodeCount(ast), input_length, i, missing = 0;
     const unsigned char *input = (const unsigned char *)USFM_Ast_GetInput(ast, &input_length);
     unsigned char *covered = (unsigned char *)calloc(input_length + 1u, 1);
     if (covered == NULL) return 1;
     for (i = 0; i < count; i++) {
-        const USFM_Node *n = &nodes[i];
+        USFM_Node node = USFM_Ast_GetNode(ast, i);
+        const USFM_Node *n = &node;
         if (n->kind == USFM_AST_TEXT || n->kind == USFM_AST_ARGUMENT ||
             n->kind == USFM_AST_ATTRIBUTES) {
             memset(covered + n->span.offset, 1, n->span.length);
@@ -230,7 +256,6 @@ static int check_same_parse(const USFM_Ast *a, const USFM_Err *ea, const USFM_As
                             const USFM_Err *eb, const char *label)
 {
     uint32_t na, nb, da, db, ca, cb, va, vb, i;
-    const USFM_Node *xa, *xb;
     const USFM_Diagnostic *ga, *gb;
     const USFM_ChapterEntry *ha, *hb;
     const USFM_VerseEntry *wa, *wb;
@@ -246,15 +271,17 @@ static int check_same_parse(const USFM_Ast *a, const USFM_Err *ea, const USFM_As
                 (unsigned)ea->pos, (unsigned)eb->pos);
         return 1;
     }
-    xa = USFM_Ast_GetNodes(a, &na);
-    xb = USFM_Ast_GetNodes(b, &nb);
+    na = USFM_Ast_GetNodeCount(a);
+    nb = USFM_Ast_GetNodeCount(b);
     for (i = 0; i < na && i < nb; i++) {
-        if (memcmp(&xa[i], &xb[i], sizeof xa[i]) != 0) {
+        USFM_Node x = USFM_Ast_GetNode(a, i), y = USFM_Ast_GetNode(b, i);
+        uint32_t px = USFM_Node_GetParent(a, i), py = USFM_Node_GetParent(b, i);
+        if (memcmp(&x, &y, sizeof x) != 0 || px != py) {
             fprintf(stderr, "%s: node %u differs: kind %u/%u marker %u/%u span %u+%u/%u+%u"
                     " parent %u/%u end %u/%u flags 0x%02x/0x%02x\n", label, i,
-                    xa[i].kind, xb[i].kind, xa[i].marker, xb[i].marker, xa[i].span.offset,
-                    xa[i].span.length, xb[i].span.offset, xb[i].span.length, xa[i].parent,
-                    xb[i].parent, xa[i].end, xb[i].end, xa[i].level_flags, xb[i].level_flags);
+                    x.kind, y.kind, x.marker, y.marker, x.span.offset, x.span.length,
+                    y.span.offset, y.span.length, px, py, x.end, y.end, x.level_flags,
+                    y.level_flags);
             return 1;
         }
     }
