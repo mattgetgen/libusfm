@@ -262,6 +262,40 @@ static void test_node_structure(void)
     USFM_Ast_Free(ast);
 }
 
+/* Spans nested to the depth limit after a verse: every TEXT item still
+ * reports its innermost span and its paragraph, so the iterator's
+ * stack holds the deepest nesting the parser builds. */
+static void test_verse_iterator_deep_nesting(void)
+{
+    char doc[16 + 62 * 6];
+    size_t len = 0;
+    uint32_t i, texts = 0, wrong = 0;
+    USFM_Ast *ast;
+    USFM_VerseEntry entry;
+    USFM_VerseIter it;
+    USFM_VerseItem item;
+    memcpy(doc, "\\c 1\n\\p \\v 1 ", 13);
+    len = 13;
+    for (i = 0; i < 62; i++) {          /* BOOK + PARA + 62 spans = 64 */
+        memcpy(doc + len, "\\+w x", 5);
+        len += 5;
+    }
+    doc[len] = '\0';
+    ast = parse_with_version(doc, USFM_VERSION_AUTO);
+    CHECK(ast != NULL && USFM_Ast_FindVerse(ast, 1, 1, &entry) != USFM_NIL);
+    if (ast == NULL) return;
+    USFM_VerseIter_Init(&it, ast, &entry, 0);
+    while (USFM_VerseIter_Next(&it, &item)) {
+        texts++;
+        wrong += item.para != USFM_Node_GetParent(ast, entry.node);
+        wrong += item.style != USFM_Node_GetParent(ast, item.node);
+        wrong += USFM_Ast_GetNodeKind(ast, item.style) != USFM_AST_CHAR;
+    }
+    CHECK_EQ(texts, 62);
+    CHECK_EQ(wrong, 0);
+    USFM_Ast_Free(ast);
+}
+
 /* The NULL rules documented in usfm.h. */
 static void test_null_ast_is_accepted(void)
 {
@@ -330,6 +364,7 @@ static void run_iter_tests(void)
     RUN(test_last_verse_ends_at_periph);
     RUN(test_verse_after_division_is_chapterless);
     RUN(test_node_structure);
+    RUN(test_verse_iterator_deep_nesting);
     RUN(test_null_ast_is_accepted);
     RUN(test_find_chapter_zero);
 }

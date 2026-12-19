@@ -114,11 +114,6 @@ static int check_ast(const USFM_Ast *ast)
             CHECK_AST_FAIL("node %u: a single-field getter disagrees with GetNode", i);
         if (text != input + n->span.offset || text_length != n->span.length)
             CHECK_AST_FAIL("node %u: GetText is not its span", i);
-        /* Until nodes stop storing it: the built column matches the
-         * parent the parser recorded. */
-        if (USFM_Node_GetParent(ast, i) != USFM__N_PARENT(usfm__node_view(ast), i))
-            CHECK_AST_FAIL("node %u: GetParent %u, stored parent %u", i,
-                           USFM_Node_GetParent(ast, i), USFM__N_PARENT(usfm__node_view(ast), i));
         first_child = USFM_Node_GetFirstChild(ast, i);
         if (first_child != (n->end > i + 1 ? i + 1 : USFM_NIL) ||
             (first_child != USFM_NIL && USFM_Node_GetParent(ast, first_child) != i))

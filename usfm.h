@@ -2582,17 +2582,23 @@ static int usfm__scan_next_scalar(USFM_Scanner *s, USFM_ScanToken *t)
 
 /* ===== AST handle ===== */
 
-/* How a node is stored (internal; the public USFM_Node is a copy of
- * some of these fields). Read and write it only through a
- * USFM__NodeView and the USFM__N_* macros below. */
-typedef struct USFM__NodeRec {
-    uint32_t    parent;                 /* USFM_NIL for the root */
-    uint32_t    end;                    /* one past last descendant */
-    USFM_Span   span;
+/* Nodes are stored as columns, one array per group of fields, all
+ * indexed by node: span[i], end[i] and meta[i] (marker, kind and flags,
+ * which are mostly read together). The three arrays share one block,
+ * span first so every column stays aligned:
+ *
+ *     [ span: 8 B x capacity | end: 4 B x capacity | meta: 4 B x capacity ]
+ *
+ * 16 bytes per node. Read and write them only through a USFM__NodeView
+ * and the USFM__N_* macros below. Parents are not stored: see
+ * USFM_Node_GetParent. */
+typedef struct USFM__NodeMeta {
     USFM_Marker marker;
     uint8_t     kind;
     uint8_t     level_flags;
-} USFM__NodeRec;
+} USFM__NodeMeta;
+
+#define USFM__NODE_BYTES (sizeof(USFM_Span) + sizeof(uint32_t) + sizeof(USFM__NodeMeta))
 
 struct USFM_Ast {
     USFM_Alc           alc;                 /* copy of the caller's allocator */
@@ -2603,7 +2609,9 @@ struct USFM_Ast {
     uint8_t            chapters_sorted;     /* strictly increasing numbers */
     uint8_t            verses_sorted;       /* per chapter: increasing, no overlap */
     uint8_t            reserved;
-    USFM__NodeRec     *nodes;
+    USFM_Span         *node_span;           /* the node block (see above) */
+    uint32_t          *node_end;            /* ... inside it */
+    USFM__NodeMeta    *node_meta;           /* ... inside it */
     uint32_t           node_count, node_capacity;
     uint32_t          *parents;             /* node_count entries, built on
                                                first use; NULL until then */
@@ -2627,36 +2635,71 @@ struct USFM_Ast {
  * Take a view at the top of a function with usfm__node_view(ast) and
  * use it until the next usfm__append, which may move the storage. The
  * view is a local copy of the storage pointer(s): the compiler keeps it
- * in a register, where `ast->nodes` would be reloaded after every byte
- * store (a uint8_t store may alias any memory, including `ast`). */
+ * in a register, where `ast->node_meta` would be reloaded after every
+ * byte store (a uint8_t store may alias any memory, including `ast`). */
 typedef struct USFM__NodeView {
-    USFM__NodeRec *nodes;
+    USFM_Span      *span;
+    uint32_t       *end;
+    USFM__NodeMeta *meta;
 } USFM__NodeView;
 
 static USFM__NodeView usfm__node_view(const USFM_Ast *ast)
 {
     USFM__NodeView v;
-    v.nodes = ast->nodes;
+    v.span = ast->node_span;
+    v.end = ast->node_end;
+    v.meta = ast->node_meta;
     return v;
 }
 
 /* Node fields, by index, through view v. Each is an lvalue: read it,
  * or assign to it. */
-#define USFM__N_KIND(v, i)     ((v).nodes[(i)].kind)
-#define USFM__N_MARKER(v, i)   ((v).nodes[(i)].marker)
-#define USFM__N_FLAGS(v, i)    ((v).nodes[(i)].level_flags)
-#define USFM__N_END(v, i)      ((v).nodes[(i)].end)
-#define USFM__N_PARENT(v, i)   ((v).nodes[(i)].parent)
-#define USFM__N_SPAN(v, i)     ((v).nodes[(i)].span)
-#define USFM__N_SPAN_OFF(v, i) ((v).nodes[(i)].span.offset)
-#define USFM__N_SPAN_LEN(v, i) ((v).nodes[(i)].span.length)
+#define USFM__N_KIND(v, i)     ((v).meta[(i)].kind)
+#define USFM__N_MARKER(v, i)   ((v).meta[(i)].marker)
+#define USFM__N_FLAGS(v, i)    ((v).meta[(i)].level_flags)
+#define USFM__N_END(v, i)      ((v).end[(i)])
+#define USFM__N_SPAN(v, i)     ((v).span[(i)])
+#define USFM__N_SPAN_OFF(v, i) ((v).span[(i)].offset)
+#define USFM__N_SPAN_LEN(v, i) ((v).span[(i)].length)
+
+/* Points ast's columns into `block`, which holds `capacity` nodes. */
+static void usfm__set_node_block(USFM_Ast *ast, void *block, uint32_t capacity)
+{
+    ast->node_span = (USFM_Span *)block;
+    ast->node_end = (uint32_t *)(ast->node_span + capacity);
+    ast->node_meta = (USFM__NodeMeta *)(ast->node_end + capacity);
+    ast->node_capacity = capacity;
+}
+
+/* Makes room for one more node: a block of twice the capacity, each
+ * column copied to its new place, the old block freed. Returns 0 (and
+ * leaves everything as it was) if the block can't be allocated. */
+static int usfm__grow_nodes(USFM_Ast *ast)
+{
+    uint32_t n = ast->node_count;
+    uint32_t capacity = usfm__grow_capacity(ast->node_capacity, (uint32_t)USFM__NODE_BYTES, n + 1);
+    USFM_Span *old = ast->node_span;
+    uint32_t *old_end = ast->node_end;
+    USFM__NodeMeta *old_meta = ast->node_meta;
+    uint32_t old_capacity = ast->node_capacity;
+    void *block;
+    if (capacity == 0) return 0;
+    block = usfm__alloc(&ast->alc, (size_t)capacity * USFM__NODE_BYTES);
+    if (block == NULL) return 0;
+    usfm__set_node_block(ast, block, capacity);
+    memcpy(ast->node_span, old, (size_t)n * sizeof *old);
+    memcpy(ast->node_end, old_end, (size_t)n * sizeof *old_end);
+    memcpy(ast->node_meta, old_meta, (size_t)n * sizeof *old_meta);
+    usfm__free(&ast->alc, old, (size_t)old_capacity * USFM__NODE_BYTES);
+    return 1;
+}
 
 USFM_API void USFM_Ast_Free(USFM_Ast *ast)
 {
     USFM_Alc alc;
     if (ast == NULL) return;
     alc = ast->alc;
-    usfm__free(&alc, ast->nodes, (size_t)ast->node_capacity * sizeof(USFM__NodeRec));
+    usfm__free(&alc, ast->node_span, (size_t)ast->node_capacity * USFM__NODE_BYTES);
     usfm__free(&alc, ast->parents, (size_t)ast->node_count * sizeof(uint32_t));
     usfm__free(&alc, ast->chapters, (size_t)ast->chapter_capacity * sizeof(USFM_ChapterEntry));
     usfm__free(&alc, ast->verses, (size_t)ast->verse_capacity * sizeof(USFM_VerseEntry));
@@ -3347,17 +3390,13 @@ USFM__INLINE uint32_t usfm__append(USFM_Parser *p, uint8_t kind, USFM_Span span,
     uint32_t index, span_end;
     if (p->failed) return USFM_NIL;
     if (ast->node_count == ast->node_capacity) {
-        void *grown = usfm__grow(&ast->alc, ast->nodes, &ast->node_capacity,
-                                 sizeof(USFM__NodeRec), ast->node_count + 1);
-        if (grown == NULL) {
+        if (!usfm__grow_nodes(ast)) {
             p->failed = 1;
             return USFM_NIL;
         }
-        ast->nodes = (USFM__NodeRec *)grown;
     }
     index = ast->node_count++;
     v = usfm__node_view(ast);           /* after any growth */
-    USFM__N_PARENT(v, index) = p->depth > 0 ? p->stack[p->depth - 1].node : USFM_NIL;
     USFM__N_END(v, index) = index + 1;
     USFM__N_SPAN(v, index) = span;
     USFM__N_MARKER(v, index) = marker;
@@ -3474,13 +3513,6 @@ static void usfm__trim_last_text(USFM_Parser *p)
     USFM_Ast *ast = p->ast;
     USFM__NodeView v = usfm__node_view(ast);
     uint32_t last;
-    /* Same answer as "the last node is TEXT and its parent is the top"
-     * (kept as a check while nodes still store their parent). */
-    USFM_ASSERT((ast->node_count > p->closed_at &&
-                 USFM__N_KIND(v, ast->node_count - 1) == USFM_AST_TEXT) ==
-                (ast->node_count > 0 &&
-                 USFM__N_KIND(v, ast->node_count - 1) == USFM_AST_TEXT &&
-                 USFM__N_PARENT(v, ast->node_count - 1) == p->stack[p->depth - 1].node));
     if (ast->node_count <= p->closed_at) return;
     last = ast->node_count - 1;
     if (USFM__N_KIND(v, last) != USFM_AST_TEXT) return;
@@ -4426,7 +4458,7 @@ static void usfm__finish(USFM_Parser *p)
     }
 }
 
-/* Cap on the initial node-array estimate (1 << 20 nodes = 20 MiB). */
+/* Cap on the initial node-array estimate (1 << 20 nodes = 16 MiB). */
 #define USFM__NODE_ESTIMATE_MAX (1u << 20)
 
 /* Builds the parent column. Returns 0 if it can't be allocated. The
@@ -4529,14 +4561,13 @@ static USFM_Ast *usfm__parse_opts_impl(const char *input, uint32_t input_length,
      * growth allocates only what the tree really needs. */
     estimate = input_length / 6u + 16u;
     if (estimate > USFM__NODE_ESTIMATE_MAX) estimate = USFM__NODE_ESTIMATE_MAX;
-    grown = usfm__alloc(alc, (size_t)estimate * sizeof(USFM__NodeRec));
-    if (grown != NULL) ast->node_capacity = estimate;
+    grown = usfm__alloc(alc, (size_t)estimate * USFM__NODE_BYTES);
     if (grown == NULL) {
         USFM_Ast_Free(ast);
         usfm__set_err(err, USFM_ERR_NOMEM, 0);
         return NULL;
     }
-    ast->nodes = (USFM__NodeRec *)grown;
+    usfm__set_node_block(ast, grown, estimate);
 
     memset(&p, 0, sizeof p);
     p.ast = ast;
