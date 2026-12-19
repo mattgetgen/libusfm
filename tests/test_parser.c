@@ -102,6 +102,36 @@ static void test_parse_trim_recomputes_loose_ws(void)
     CHECK_EQ(text_flags("\\p a\n\\w b\\w*", 0), USFM_TF_HAS_LOOSE_WS);
 }
 
+/* Stray end markers make no node, so several whitespace-only TEXT
+ * siblings can end a paragraph, and markers that add no node (\esbe
+ * with no sidebar open) can trim again and again with nothing appended
+ * in between. Each trim removes one whitespace-only TEXT, and the next
+ * trim must still find the TEXT before it. */
+static void test_parse_trim_chain(void)
+{
+    CHECK_TREE("\\p a \\nd* \\esbe\\esbe\\p b",
+        "BOOK\n"
+        "  PARA p\n"
+        "    TEXT \"a\"\n"
+        "  PARA p\n"
+        "    TEXT \"b\"\n");
+    CHECK_TREE("\\p a \\nd* \\nd* \\esbe\\esbe\\esbe\\p b",
+        "BOOK\n"
+        "  PARA p\n"
+        "    TEXT \"a\"\n"
+        "  PARA p\n"
+        "    TEXT \"b\"\n");
+    /* The TEXT before the removed one belongs to a closed span: it is
+     * not trimmed. */
+    CHECK_TREE("\\p \\w a \\w*\\nd* \\esbe\\esbe\\p b",
+        "BOOK\n"
+        "  PARA p\n"
+        "    CHAR w\n"
+        "      TEXT \"a \"\n"
+        "  PARA p\n"
+        "    TEXT \"b\"\n");
+}
+
 static void test_parse_headers(void)
 {
     CHECK_TREE("\\id GEN\n\\h Genesis\n\\toc1 The First Book\n\\mt1 Genesis\n",
@@ -256,6 +286,7 @@ static void run_parser_tests(void)
     RUN(test_parse_implied_paragraph);
     RUN(test_parse_trailing_whitespace);
     RUN(test_parse_trim_recomputes_loose_ws);
+    RUN(test_parse_trim_chain);
     RUN(test_parse_headers);
     RUN(test_parse_number_and_code_diagnostics);
     RUN(test_parse_book_code_and_tables);
