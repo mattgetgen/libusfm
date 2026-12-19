@@ -2727,9 +2727,8 @@ typedef struct USFM_Parser {
 #endif
     uint32_t         depth;
     uint32_t         last_end;          /* end of the last token placed */
-    uint32_t         tail_texts;        /* how many nodes at the end of the
-                                           array are TEXT children of the top
-                                           frame: see usfm__trim_last_text */
+    uint32_t         closed_at;         /* node count at the last close:
+                                           see usfm__trim_last_text */
     uint32_t         text_node;         /* last TEXT node made from a TEXT
                                            token, or USFM_NIL ... */
     uint32_t         text_offset;       /* ... its span offset ... */
@@ -3364,9 +3363,6 @@ USFM__INLINE uint32_t usfm__append(USFM_Parser *p, uint8_t kind, USFM_Span span,
     USFM__N_MARKER(v, index) = marker;
     USFM__N_KIND(v, index) = kind;
     USFM__N_FLAGS(v, index) = level_flags;
-    /* A TEXT node extends the run of TEXT children at the end of the
-     * array; any other node is a child that ends it. */
-    p->tail_texts = kind == USFM_AST_TEXT ? p->tail_texts + 1 : 0;
     span_end = span.offset + span.length;
     if (span_end > p->last_end) p->last_end = span_end;
     return index;
@@ -3413,7 +3409,7 @@ static void usfm__close_top(USFM_Parser *p)
     uint32_t node;
     USFM_ASSERT(p->depth > 1);
     node = p->stack[--p->depth].node;
-    p->tail_texts = 0;                  /* the new top's last child is `node` */
+    p->closed_at = p->ast->node_count;
     USFM__N_END(v, node) = p->ast->node_count;
     if (p->last_end > USFM__N_SPAN_OFF(v, node) + USFM__N_SPAN_LEN(v, node)) {
         USFM__N_SPAN_LEN(v, node) = p->last_end - USFM__N_SPAN_OFF(v, node);
@@ -3464,11 +3460,12 @@ static uint32_t usfm__find_kind(const USFM_Parser *p, uint8_t kind)
 }
 
 /* Trims trailing whitespace from the last TEXT node if it belongs to the
- * open top container, removing the node if nothing is left. Whether it
- * belongs there is p->tail_texts > 0: appends count the TEXT nodes at
- * the end of the array that are children of the top frame, and any
- * other append or a close resets the count. A count, not a flag, so
- * that after a removal the TEXT node before it is still known. Called
+ * open top container, removing the node if nothing is left. A node
+ * belongs to the top exactly when no frame closed after it was
+ * appended: only closes change the top without appending, and the
+ * first close after it pops the frame it went into. So the test is
+ * "its index is at least p->closed_at". It still holds for the node
+ * before, after a removal. Called
  * before paragraph-level markers, \v and the end of input. The scanner
  * set HAS_LOOSE_WS from the untrimmed text, so it is recomputed from
  * what is left (only whitespace is trimmed: the other flags stay). */
@@ -3479,12 +3476,14 @@ static void usfm__trim_last_text(USFM_Parser *p)
     uint32_t last;
     /* Same answer as "the last node is TEXT and its parent is the top"
      * (kept as a check while nodes still store their parent). */
-    USFM_ASSERT((p->tail_texts > 0) ==
+    USFM_ASSERT((ast->node_count > p->closed_at &&
+                 USFM__N_KIND(v, ast->node_count - 1) == USFM_AST_TEXT) ==
                 (ast->node_count > 0 &&
                  USFM__N_KIND(v, ast->node_count - 1) == USFM_AST_TEXT &&
                  USFM__N_PARENT(v, ast->node_count - 1) == p->stack[p->depth - 1].node));
-    if (p->tail_texts == 0) return;
+    if (ast->node_count <= p->closed_at) return;
     last = ast->node_count - 1;
+    if (USFM__N_KIND(v, last) != USFM_AST_TEXT) return;
     while (USFM__N_SPAN_LEN(v, last) > 0) {
         char c = ast->input[USFM__N_SPAN_OFF(v, last) + USFM__N_SPAN_LEN(v, last) - 1];
         if (c != ' ' && c != '\t' && c != '\r' && c != '\n') break;
@@ -3492,7 +3491,6 @@ static void usfm__trim_last_text(USFM_Parser *p)
     }
     if (USFM__N_SPAN_LEN(v, last) == 0) {
         ast->node_count--;
-        p->tail_texts--;
     } else if (USFM__N_FLAGS(v, last) & USFM_TF_HAS_LOOSE_WS) {
         /* Only the CR/LF/TAB flag can change: trimmed bytes are ASCII
          * blanks, so validity (USFM_TF_INVALID_UTF8) is unchanged too.
