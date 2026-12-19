@@ -4,7 +4,7 @@ static void test_struct_sizes(void)
 {
     CHECK_EQ(sizeof(USFM_Span), 8);
     CHECK_EQ(sizeof(USFM_Token), 12);
-    CHECK_EQ(sizeof(USFM_Node), 20);
+    CHECK_EQ(sizeof(USFM_Node), 16);
     CHECK_EQ(sizeof(USFM_Diagnostic), 12);
     CHECK_EQ(sizeof(USFM_ChapterEntry), 20);
     CHECK_EQ(sizeof(USFM_VerseEntry), 16);
@@ -45,14 +45,14 @@ static void test_node_level_and_flags_parsed(void)
     const char *usfm = "\\s1 H\n\\q2 a \\+nd b\\+nd* \\qt-s\\*";
     USFM_Ast *ast;
     uint32_t count, i, seen = 0;
-    const USFM_Node *nodes;
     memset(&config, 0, sizeof config);
     ast = USFM_Ast_Parse(usfm, (uint32_t)strlen(usfm), &config, &err);
     CHECK(ast != NULL);
     if (ast == NULL) return;
-    nodes = USFM_Ast_GetNodes(ast, &count);
+    count = USFM_Ast_GetNodeCount(ast);
     for (i = 0; i < count; i++) {
-        const USFM_Node *n = &nodes[i];
+        USFM_Node node = USFM_Ast_GetNode(ast, i);
+        const USFM_Node *n = &node;
         if (n->kind == USFM_AST_PARA && n->marker == USFM_M_S) {
             seen++;
             CHECK_EQ(USFM_Node_GetLevel(n), 1);

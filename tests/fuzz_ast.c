@@ -152,23 +152,23 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
         USFM_Ast *plain = USFM_Ast_ParseOpts((const char *)data + 2, (uint32_t)(size - 2), &config,
                                              flags | USFM_PARSE_NO_UTF8_CHECK, NULL, &err);
         uint32_t na, nb, da, db, i, j;
-        const USFM_Node *x, *y;
         const USFM_Diagnostic *dx, *dy;
         if (plain == NULL) abort();
         /* And the fast path with validation off. */
         if (check_fast_path((const char *)data + 2, (uint32_t)(size - 2), &config,
                             flags | USFM_PARSE_NO_UTF8_CHECK, "fuzz, no UTF-8 check") != 0) abort();
-        x = USFM_Ast_GetNodes(ast, &na);
-        y = USFM_Ast_GetNodes(plain, &nb);
+        na = USFM_Ast_GetNodeCount(ast);
+        nb = USFM_Ast_GetNodeCount(plain);
         if (na != nb) abort();
         for (i = 0; i < na; i++) {
-            uint8_t k = x[i].kind;
+            USFM_Node x = USFM_Ast_GetNode(ast, i), y = USFM_Ast_GetNode(plain, i);
+            uint8_t k = x.kind;
             uint8_t ignore = (k == USFM_AST_TEXT || k == USFM_AST_ARGUMENT ||
                               k == USFM_AST_ATTRIBUTES) ? USFM_TF_INVALID_UTF8 : 0;
-            if (x[i].kind != y[i].kind || x[i].marker != y[i].marker || x[i].parent != y[i].parent ||
-                x[i].end != y[i].end || x[i].span.offset != y[i].span.offset ||
-                x[i].span.length != y[i].span.length ||
-                (uint8_t)(x[i].level_flags & ~ignore) != y[i].level_flags) abort();
+            if (x.kind != y.kind || x.marker != y.marker ||
+                USFM_Node_GetParent(ast, i) != USFM_Node_GetParent(plain, i) || x.end != y.end ||
+                x.span.offset != y.span.offset || x.span.length != y.span.length ||
+                (uint8_t)(x.level_flags & ~ignore) != y.level_flags) abort();
         }
         dx = USFM_Ast_GetDiagnostics(ast, &da);
         dy = USFM_Ast_GetDiagnostics(plain, &db);

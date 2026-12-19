@@ -338,8 +338,8 @@ typedef struct Doc {
     const char      *path;
     const char      *input;
     uint32_t         length;
-    const USFM_Node *nodes;
-    uint32_t         count;
+    const USFM_Ast  *ast;
+    uint32_t         count;             /* nodes */
 } Doc;
 
 /* The marker as written in the source: "\p", "\+w", "\qt-s". Length 0
@@ -383,13 +383,14 @@ static uint32_t closer_offset(const Doc *doc, const USFM_Node *n, uint32_t *leng
     return 0;
 }
 
-/* The ARGUMENT child of a node (always its first child), or NULL. */
-static const USFM_Node *argument_of(const Doc *doc, uint32_t i)
+/* The span of node i's ARGUMENT child (always its first child).
+ * Returns 0 if it has none. */
+static int argument_of(const Doc *doc, uint32_t i, USFM_Span *span)
 {
-    if (i + 1 < doc->nodes[i].end && doc->nodes[i + 1].kind == USFM_AST_ARGUMENT) {
-        return &doc->nodes[i + 1];
-    }
-    return NULL;
+    uint32_t child = USFM_Node_GetFirstChild(doc->ast, i);
+    if (child == USFM_NIL || USFM_Ast_GetNodeKind(doc->ast, child) != USFM_AST_ARGUMENT) return 0;
+    *span = USFM_Ast_GetNodeSpan(doc->ast, child);
+    return 1;
 }
 
 static int is_line_kind(uint8_t kind)
@@ -422,7 +423,8 @@ static void walk(const Doc *doc, const View *view, uint32_t lo, uint32_t hi)
     uint32_t stack[WALK_DEPTH], context[WALK_DEPTH];
     uint32_t depth = 0, n_context = 0, i, p;
     if (lo >= hi) return;
-    for (p = doc->nodes[lo].parent; p != USFM_NIL && n_context < WALK_DEPTH; p = doc->nodes[p].parent) {
+    for (p = USFM_Node_GetParent(doc->ast, lo); p != USFM_NIL && n_context < WALK_DEPTH;
+         p = USFM_Node_GetParent(doc->ast, p)) {
         context[n_context++] = p;
     }
     while (n_context > 0) {                         /* outermost first */
@@ -432,14 +434,16 @@ static void walk(const Doc *doc, const View *view, uint32_t lo, uint32_t hi)
     }
     i = lo;
     while (i < hi) {                                /* each pass advances i */
-        const USFM_Node *n = &doc->nodes[i];
-        while (depth > 0 && doc->nodes[stack[depth - 1]].end <= i) view->close(doc, stack[--depth]);
+        uint32_t end = USFM_Ast_GetNodeEnd(doc->ast, i);
+        while (depth > 0 && USFM_Ast_GetNodeEnd(doc->ast, stack[depth - 1]) <= i) {
+            view->close(doc, stack[--depth]);
+        }
         if (!view->open(doc, i, depth, 0)) {
             view->close(doc, i);
-            i = n->end;
+            i = end;
             continue;
         }
-        if (n->end > i + 1 && depth < WALK_DEPTH) {
+        if (end > i + 1 && depth < WALK_DEPTH) {
             stack[depth++] = i;
         } else {
             view->close(doc, i);
@@ -479,7 +483,8 @@ static void usfm_space(void)
 
 static int usfm_open(const Doc *doc, uint32_t i, uint32_t depth, int context)
 {
-    const USFM_Node *n = &doc->nodes[i];
+    USFM_Node node = USFM_Ast_GetNode(doc->ast, i);
+    const USFM_Node *n = &node;
     const char *src = doc->input + n->span.offset;
     const char *color;
     uint32_t mlen;
@@ -497,7 +502,12 @@ static int usfm_open(const Doc *doc, uint32_t i, uint32_t depth, int context)
         out_str("//");
         return 1;
     case USFM_AST_ARGUMENT:
-        color = n->parent != USFM_NIL ? usfm_marker_color(&doc->nodes[n->parent]) : NULL;
+        if (USFM_Node_GetParent(doc->ast, i) != USFM_NIL) {
+            USFM_Node parent = USFM_Ast_GetNode(doc->ast, USFM_Node_GetParent(doc->ast, i));
+            color = usfm_marker_color(&parent);
+        } else {
+            color = NULL;
+        }
         out_char(' ');
         out_color(color);
         out_bytes(src, n->span.length);
@@ -534,7 +544,8 @@ static int usfm_open(const Doc *doc, uint32_t i, uint32_t depth, int context)
 
 static void usfm_close(const Doc *doc, uint32_t i)
 {
-    const USFM_Node *n = &doc->nodes[i];
+    USFM_Node node = USFM_Ast_GetNode(doc->ast, i);
+    const USFM_Node *n = &node;
     uint32_t length, offset;
     if (n->kind == USFM_AST_TEXT || n->kind == USFM_AST_OPTBREAK || n->kind == USFM_AST_ARGUMENT ||
         n->kind == USFM_AST_ATTRIBUTES) {
@@ -600,7 +611,8 @@ static void tree_flag(const char *word)
 
 static int tree_open(const Doc *doc, uint32_t i, uint32_t depth, int context)
 {
-    const USFM_Node *n = &doc->nodes[i];
+    USFM_Node node = USFM_Ast_GetNode(doc->ast, i);
+    const USFM_Node *n = &node;
     uint8_t level = USFM_LEVEL(n->level_flags), flags = USFM_FLAGS(n->level_flags);
     uint32_t d, mlen = marker_length(doc, n);
     char number[32];
@@ -691,26 +703,28 @@ static void text_cooked(const char *s, uint32_t n)
 
 static int text_open(const Doc *doc, uint32_t i, uint32_t depth, int context)
 {
-    const USFM_Node *n = &doc->nodes[i];
-    const USFM_Node *arg;
+    USFM_Node node = USFM_Ast_GetNode(doc->ast, i);
+    const USFM_Node *n = &node;
+    USFM_Span arg;
+    int have_arg;
     (void)depth; (void)context;
     switch (n->kind) {
     case USFM_AST_HEADER: case USFM_AST_NOTE: case USFM_AST_ATTRIBUTES:
     case USFM_AST_OPTBREAK: case USFM_AST_ARGUMENT:
         return 0;
     case USFM_AST_CHAPTER:
-        arg = argument_of(doc, i);
+        have_arg = argument_of(doc, i, &arg);
         out_newline_if_needed();
         out_color(SGR_NUMBER);
-        if (arg) out_bytes(doc->input + arg->span.offset, arg->span.length);
+        if (have_arg) out_bytes(doc->input + arg.offset, arg.length);
         out_reset(SGR_NUMBER);
         out_char('\n');
         return 0;
     case USFM_AST_VERSE:
-        arg = argument_of(doc, i);
+        have_arg = argument_of(doc, i, &arg);
         if (!out.at_line_start && out.last != ' ' && out.last != '\t') out_char(' ');
         out_color(SGR_NUMBER);
-        if (arg) out_bytes(doc->input + arg->span.offset, arg->span.length);
+        if (have_arg) out_bytes(doc->input + arg.offset, arg.length);
         out_reset(SGR_NUMBER);
         tv.need_space = 1;
         return 0;
@@ -739,7 +753,8 @@ static int text_open(const Doc *doc, uint32_t i, uint32_t depth, int context)
 
 static void text_close(const Doc *doc, uint32_t i)
 {
-    const USFM_Node *n = &doc->nodes[i];
+    USFM_Node node = USFM_Ast_GetNode(doc->ast, i);
+    const USFM_Node *n = &node;
     if (n->kind == USFM_AST_PARA && (USFM_FLAGS(n->level_flags) & USFM_NF_HEADING) &&
         tv.heading_depth > 0) {
         tv.heading_depth--;
@@ -879,9 +894,9 @@ static int resolve_ref(const USFM_Ast *ast, const Ref *ref, uint32_t *lo, uint32
 /* Drops trailing nodes none of whose content is selected: the range
  * of verse 3 ends at the \v of verse 4, so it would otherwise end with
  * the opening of verse 4's paragraph. */
-static uint32_t trim_range_end(const USFM_Node *nodes, uint32_t lo, uint32_t hi)
+static uint32_t trim_range_end(const USFM_Ast *ast, uint32_t lo, uint32_t hi)
 {
-    while (hi > lo + 1 && nodes[hi - 1].end > hi) hi--;    /* bounded by hi - lo */
+    while (hi > lo + 1 && USFM_Ast_GetNodeEnd(ast, hi - 1) > hi) hi--;  /* bounded by hi - lo */
     return hi;
 }
 
@@ -1021,12 +1036,13 @@ int main(int argc, char **argv)
         doc.path = in.path;
         doc.input = in.data;
         doc.length = in.length;
-        doc.nodes = USFM_Ast_GetNodes(ast, &doc.count);
+        doc.ast = ast;
+        doc.count = USFM_Ast_GetNodeCount(ast);
         if (diagnostics) print_diagnostics(&doc, ast);
 
         if (ref.present) {
             if (!book_matches(&ref, ast) || !resolve_ref(ast, &ref, &lo, &hi)) continue;
-            hi = trim_range_end(doc.nodes, lo, hi);
+            hi = trim_range_end(ast, lo, hi);
             matched = 1;
         } else {
             lo = 0;

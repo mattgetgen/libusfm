@@ -339,13 +339,15 @@ static void test_utf8_opt_out(void)
     USFM_Err err;
     uint32_t count, n, i, flagged = 0;
     USFM_Ast *ast = utf8_parse(legacy, (uint32_t)strlen(legacy), USFM_PARSE_NO_UTF8_CHECK, &err);
-    const USFM_Node *nodes;
     CHECK(ast != NULL);
     if (ast == NULL) return;
     USFM_Ast_GetDiagnostics(ast, &count);
     CHECK_EQ(count, 0);
-    nodes = USFM_Ast_GetNodes(ast, &n);
-    for (i = 0; i < n; i++) flagged += (nodes[i].kind == USFM_AST_TEXT && (nodes[i].level_flags & USFM_TF_INVALID_UTF8));
+    n = USFM_Ast_GetNodeCount(ast);
+    for (i = 0; i < n; i++) {
+        USFM_Node node = USFM_Ast_GetNode(ast, i);
+        flagged += node.kind == USFM_AST_TEXT && (node.level_flags & USFM_TF_INVALID_UTF8);
+    }
     CHECK_EQ(flagged, 0);
     USFM_Ast_Free(ast);
 }
@@ -365,15 +367,15 @@ static void test_utf8_legacy_book(void)
     USFM_Ast *a = utf8_parse(utf8, (uint32_t)strlen(utf8), 0, &err);
     USFM_Ast *b = utf8_parse(cp1252, (uint32_t)strlen(cp1252), 0, &err);
     uint32_t na, nb, i, da, db, same = 1;
-    const USFM_Node *x, *y;
     CHECK(a != NULL && b != NULL);
     if (a == NULL || b == NULL) { USFM_Ast_Free(a); USFM_Ast_Free(b); return; }
-    x = USFM_Ast_GetNodes(a, &na);
-    y = USFM_Ast_GetNodes(b, &nb);
+    na = USFM_Ast_GetNodeCount(a);
+    nb = USFM_Ast_GetNodeCount(b);
     CHECK_EQ(na, nb);
     for (i = 0; i < na && i < nb; i++) {
-        if (x[i].kind != y[i].kind || x[i].marker != y[i].marker || x[i].parent != y[i].parent ||
-            x[i].end != y[i].end) same = 0;
+        USFM_Node x = USFM_Ast_GetNode(a, i), y = USFM_Ast_GetNode(b, i);
+        if (x.kind != y.kind || x.marker != y.marker || x.end != y.end ||
+            USFM_Node_GetParent(a, i) != USFM_Node_GetParent(b, i)) same = 0;
     }
     CHECK(same);
     USFM_Ast_GetDiagnostics(a, &da);
@@ -415,7 +417,6 @@ static void test_utf8_parser_paths(void)
     USFM_Err err;
     USFM_Ast *ast;
     uint32_t n, i, flagged = 0;
-    const USFM_Node *nodes;
 
     /* A UTF-8 byte-order mark is not part of any run. */
     CHECK_EQ(utf8_parse_counts(bom, (uint32_t)strlen(bom), 0), 1);
@@ -446,8 +447,8 @@ static void test_utf8_parser_paths(void)
     ast = utf8_parse(both, (uint32_t)strlen(both), USFM_PARSE_NO_UTF8_CHECK, &err);
     CHECK(ast != NULL);
     if (ast == NULL) return;
-    nodes = USFM_Ast_GetNodes(ast, &n);
-    for (i = 0; i < n; i++) flagged += (nodes[i].level_flags & USFM_TF_INVALID_UTF8) != 0;
+    n = USFM_Ast_GetNodeCount(ast);
+    for (i = 0; i < n; i++) flagged += (USFM_Ast_GetNode(ast, i).level_flags & USFM_TF_INVALID_UTF8) != 0;
     CHECK_EQ(flagged, 0);
     {
         const USFM_Diagnostic *d = USFM_Ast_GetDiagnostics(ast, &n);
@@ -468,23 +469,22 @@ static void test_utf8_unclaimed_argument(void)
     USFM_Err err;
     USFM_Ast *ast;
     const USFM_Diagnostic *d;
-    const USFM_Node *nodes;
     for (i = 0; i < 62; i++) memcpy(buf + 3u * i, "\\+w", 3);
     memcpy(buf + 186, "\\f\xE9", 3);
     ast = utf8_parse(buf, 189, 0, &err);
     CHECK(ast != NULL);
     if (ast == NULL) return;
-    nodes = USFM_Ast_GetNodes(ast, &n);
+    n = USFM_Ast_GetNodeCount(ast);
     CHECK(n >= 2);
     if (n >= 2) {
-        CHECK_EQ(nodes[n - 1].kind, USFM_AST_TEXT);
-        CHECK(nodes[n - 1].level_flags & USFM_TF_INVALID_UTF8);
-        CHECK_EQ(nodes[n - 1].span.offset, 188);
-        CHECK_EQ(nodes[n - 1].span.length, 1);
-        CHECK_EQ(nodes[n - 2].kind, USFM_AST_TEXT);
-        CHECK(!(nodes[n - 2].level_flags & USFM_TF_INVALID_UTF8));
-        CHECK_EQ(nodes[n - 2].span.offset, 186);
-        CHECK_EQ(nodes[n - 2].span.length, 2);
+        CHECK_EQ(USFM_Ast_GetNode(ast, n - 1).kind, USFM_AST_TEXT);
+        CHECK(USFM_Ast_GetNode(ast, n - 1).level_flags & USFM_TF_INVALID_UTF8);
+        CHECK_EQ(USFM_Ast_GetNode(ast, n - 1).span.offset, 188);
+        CHECK_EQ(USFM_Ast_GetNode(ast, n - 1).span.length, 1);
+        CHECK_EQ(USFM_Ast_GetNode(ast, n - 2).kind, USFM_AST_TEXT);
+        CHECK(!(USFM_Ast_GetNode(ast, n - 2).level_flags & USFM_TF_INVALID_UTF8));
+        CHECK_EQ(USFM_Ast_GetNode(ast, n - 2).span.offset, 186);
+        CHECK_EQ(USFM_Ast_GetNode(ast, n - 2).span.length, 2);
     }
     d = USFM_Ast_GetDiagnostics(ast, &count);
     for (i = 0; i < count; i++) {
@@ -543,7 +543,6 @@ static void test_utf8_byte_order_marks(void)
     USFM_Err err;
     USFM_Ast *ast;
     uint32_t i, count, n;
-    const USFM_Node *nodes;
     for (i = 0; i < 4; i++) {
         uint32_t flags;
         for (flags = 0; flags <= USFM_PARSE_NO_UTF8_CHECK; flags += USFM_PARSE_NO_UTF8_CHECK) {
@@ -595,8 +594,8 @@ static void test_utf8_byte_order_marks(void)
     if (ast == NULL) return;
     USFM_Ast_GetDiagnostics(ast, &count);
     CHECK_EQ(count, 0);
-    nodes = USFM_Ast_GetNodes(ast, &n);
-    CHECK(n >= 2 && nodes[1].span.offset == 3);
+    n = USFM_Ast_GetNodeCount(ast);
+    CHECK(n >= 2 && USFM_Ast_GetNode(ast, 1).span.offset == 3);
     USFM_Ast_Free(ast);
 }
 

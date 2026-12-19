@@ -49,6 +49,63 @@ static void test_parse_fails_cleanly_at_every_allocation(void)
     CHECK(succeeded);
 }
 
+/* USFM_PARSE_BUILD_PARENTS allocates one more block: a failure there
+ * fails the parse and frees everything too. */
+static void test_build_parents_fails_cleanly(void)
+{
+    int succeeded = 0;
+    for (uint32_t n = 0; n < 64 && !succeeded; n++) {
+        TestAlc state;
+        USFM_Alc alc = test_alc(&state, n);
+        USFM_Err err;
+        USFM_Ast *ast = USFM_Ast_ParseOpts(alloc_doc, (uint32_t)strlen(alloc_doc), NULL,
+                                           USFM_PARSE_BUILD_PARENTS, &alc, &err);
+        if (ast == NULL) {
+            CHECK_EQ(err.code, USFM_ERR_NOMEM);
+            CHECK_EQ(state.live_bytes, 0);
+        } else {
+            uint32_t before = state.calls_left;
+            succeeded = 1;
+            /* Built already: GetParent allocates nothing. */
+            CHECK(ast->parents != NULL);
+            CHECK_EQ(check_ast(ast), 0);
+            CHECK_EQ(state.calls_left, before);
+            USFM_Ast_Free(ast);
+            CHECK_EQ(state.live_bytes, 0);
+        }
+        check_alc_clean(&state);
+    }
+    CHECK(succeeded);
+}
+
+/* With no memory for the parent column, GetParent scans instead and
+ * gives the same answers. */
+static void test_parent_without_memory(void)
+{
+    TestAlc state;
+    USFM_Alc alc = test_alc(&state, UINT32_MAX);
+    USFM_Err err;
+    USFM_Ast *ast = USFM_Ast_ParseOpts(alloc_doc, (uint32_t)strlen(alloc_doc), NULL,
+                                       USFM_PARSE_DEFAULT, &alc, &err);
+    USFM_Ast *ref = USFM_Ast_ParseOpts(alloc_doc, (uint32_t)strlen(alloc_doc), NULL,
+                                       USFM_PARSE_BUILD_PARENTS, NULL, &err);
+    uint32_t i, count, wrong = 0;
+    CHECK(ast != NULL && ref != NULL);
+    if (ast == NULL || ref == NULL) { USFM_Ast_Free(ast); USFM_Ast_Free(ref); return; }
+    count = USFM_Ast_GetNodeCount(ast);
+    state.calls_left = 0;
+    for (i = 0; i < count; i++) {
+        wrong += USFM_Node_GetParent(ast, i) != USFM_Node_GetParent(ref, i);
+        wrong += USFM_Node_GetNextSibling(ast, i) != USFM_Node_GetNextSibling(ref, i);
+    }
+    CHECK_EQ(wrong, 0);
+    CHECK(ast->parents == NULL);
+    USFM_Ast_Free(ast);
+    USFM_Ast_Free(ref);
+    CHECK_EQ(state.live_bytes, 0);
+    check_alc_clean(&state);
+}
+
 static void test_dropped_diagnostics_keep_the_tree(void)
 {
     /* Calls: 1 = the handle, 2 = the node array, 3 = the diagnostic
@@ -114,9 +171,7 @@ static void test_initial_node_estimate_is_capped(void)
     CHECK(ast != NULL);
     CHECK_EQ(err.code, USFM_OK);
     if (ast != NULL) {
-        uint32_t count;
-        USFM_Ast_GetNodes(ast, &count);
-        CHECK_EQ(count, 3);         /* BOOK, PARA, TEXT */
+        CHECK_EQ(USFM_Ast_GetNodeCount(ast), 3);    /* BOOK, PARA, TEXT */
         USFM_Ast_Free(ast);
     }
     CHECK_EQ(state.live_bytes, 0);
@@ -128,6 +183,8 @@ static void run_parse_alloc_tests(void)
 {
     RUN(test_parse_with_custom_allocator);
     RUN(test_parse_fails_cleanly_at_every_allocation);
+    RUN(test_build_parents_fails_cleanly);
+    RUN(test_parent_without_memory);
     RUN(test_dropped_diagnostics_keep_the_tree);
     RUN(test_copy_input_is_independent);
     RUN(test_initial_node_estimate_is_capped);
